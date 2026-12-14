@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.4] - 2026-12-14
+
+### Fixed
+
+- Fix `lip install`: depend on `github.com/LiteLDev/LeviLamina` with a version range instead of the removed `#client` variant / an exact version. No code changes; the DLL is the same as in v0.1.3.
+
 ## [0.1.3] - 2026-11-27
 
 First public release for Minecraft Bedrock 1.26.60.5 and LeviLamina Client 26.60.9 on Windows x64.
