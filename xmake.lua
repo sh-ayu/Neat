@@ -41,7 +41,7 @@ target("Neat")
     add_shflags("/PDBALTPATH:%_PDB%", {force = true})
     add_rules("@levibuildscript/linkrule")
     add_rules("@levibuildscript/modpacker", {
-        modName = "Neat", modFile = "Neat.dll", modVersion = "0.1.3", modPlatform = "client"
+        modName = "Neat", modFile = "Neat.dll", modVersion = "0.1.4", modPlatform = "client"
     })
     add_files("src/*.cpp")
     add_packages("rapidjson")
