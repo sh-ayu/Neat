@@ -64,12 +64,17 @@ constexpr auto          kSnapshotLifetime    = 250ms;
 constexpr std::size_t   kMaxVisibilityChecks = 64;
 constexpr std::size_t   kMaxLabels           = 24;
 constexpr std::size_t   kMaxNameBytes        = 64;
+constexpr std::size_t   kMaxNearbyEntries    = 4096;
+constexpr std::size_t   kMaxNameTagBytes     = 4096;
+// libc++ keeps strings up to 22 bytes inline. Keeping labels inside that buffer avoids passing a
+// heap buffer allocated by this library's statically linked libc++ to the game's allocator.
+constexpr std::size_t   kMaxInlineLabelBytes = 22;
 
 // ---------------------------------------------------------------------------------------------
 // Game functions and hooks.
 struct NearbyEntry {
     void* actor;
-    float distanceSquared;
+    float distanceSquared; // part of the game's element layout (16 bytes); not read here
 };
 struct NearbyVector {
     NearbyEntry *begin, *end, *capacity;
@@ -98,15 +103,15 @@ using FetchNearbyFn  = NearbyVector (*)(void*, Vec3 const&, int);
 using ActorTestFn    = bool (*)(void*);
 using GetNameTagFn   = std::string (*)(void*);
 using IsSolidFn      = bool (*)(void*, BlockPos const&);
-using LineLengthFn   = float (*)(void*, void*, std::string const&, float, bool);
+using LineLengthFn   = int (*)(void*, void*, std::string const&, float, bool);
 using FillFn         = void (*)(void*, Area const&, Color const&, float);
 using FlushFn        = void (*)(void*, float, std::optional<float>);
 using ClipFn         = Area (*)(void*);
-using DrawTextFn     = void (*)(void*, void*, Area const&, std::string&&, Color const&, float, std::uint8_t,
+using DrawTextFn     = void (*)(void*, void*, Area const&, std::string&&, Color const&, float, std::int32_t,
                                 Measure const&, Caret const&);
 using TickFn         = void (*)(void*);
 using RenderLevelFn  = void (*)(void*, void*, void*);
-using FovFn          = float (*)(void*, float, int);
+using FovFn          = float (*)(void*, float, bool); // LevelRendererPlayer::getFov(float, bool enableVariableFOV)
 using PerspectiveFn  = int (*)(void*);
 using FinishFn       = void (*)(void*);
 
@@ -121,7 +126,8 @@ void (*gameDelete)(void*){};
 
 template <class T>
 T function(Id id) {
-    return reinterpret_cast<T>(resolve(id));
+    auto const address = resolve(id);
+    return address ? reinterpret_cast<T>(address) : nullptr;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -138,7 +144,6 @@ struct Label {
 };
 
 struct Snapshot {
-    void*              dimension;
     Clock::time_point  captured;
     std::vector<Label> labels;
 };
@@ -156,19 +161,27 @@ std::atomic_uint         inFlight{};
 std::mutex               stateLock;
 Settings                 settings;
 Camera                   camera;
-// The player object itself is only touched on the tick thread. The render pass reads the
-// rotation component captured by the last tick, and only while that tick is recent.
-void const*              playerRotation{};
-Clock::time_point        playerTicked{};
+// The player object is only touched on the tick thread. Rotation values are copied there, and the
+// render pass reads only those copied floats while the tick is recent, never the player pointer.
+float                    playerPitch = 0, playerYaw = 0;
+bool                     hasRotation{};
+Clock::time_point        rotationTicked{};
 std::shared_ptr<Snapshot const> snapshot;
 std::uint64_t            drawnFrame = 0;
 thread_local void*       fontContext{};
 thread_local void*       currentFont{};
 thread_local bool        drawing{};
+thread_local int         hookDepth = 0;
 
 struct Guard {
-    Guard() { ++inFlight; }
-    ~Guard() { --inFlight; }
+    Guard() {
+        ++inFlight;
+        ++hookDepth;
+    }
+    ~Guard() {
+        --hookDepth;
+        --inFlight;
+    }
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -189,13 +202,16 @@ std::optional<Health> actorHealth(void* actor) {
 // Occlusion: walk the voxels between the camera and a point and stop at a solid block.
 bool blocked(void* blockSource, Vec3 from, Vec3 to) {
     static auto const isSolid = function<IsSolidFn>(Id::BlockSourceIsSolidBlockingBlock);
+    if (!isSolid) return false;
     Vec3 const  delta  = to - from;
     float const length = std::sqrt(dot(delta, delta));
     if (!(length > 0)) return false;
-    int const steps = std::min(256, static_cast<int>(std::ceil(length * 4)));
+    // Half-block steps halve the loop cost on mobile while still visiting every block the line
+    // crosses (duplicates are skipped below). Capped to bound a long diagonal ray.
+    int const steps = std::min(128, static_cast<int>(std::ceil(length * 2)));
     BlockPos  last{INT32_MIN, INT32_MIN, INT32_MIN};
     // Skip the first and the last half block: the camera and the mob may stand inside them.
-    for (int step = 2; step < steps - 1; ++step) {
+    for (int step = 1; step < steps - 1; ++step) {
         Vec3 const point = from + delta * (static_cast<float>(step) / steps);
         BlockPos const pos{static_cast<int>(std::floor(point.x)), static_cast<int>(std::floor(point.y)),
                            static_cast<int>(std::floor(point.z))};
@@ -212,26 +228,41 @@ bool blocked(void* blockSource, Vec3 from, Vec3 to) {
 // freed by this library's libc++, the same way the nearby-actor list is released.
 std::string nameTag(void* actor) {
     static auto const getNameTag = function<GetNameTagFn>(Id::ActorGetNameTag);
+    if (!getNameTag) return {};
     alignas(std::string) std::byte storage[sizeof(std::string)];
-    auto* const       raw = ::new (static_cast<void*>(storage)) std::string(getNameTag(actor));
-    std::string       copy(raw->data(), raw->size());
-    if (usesHeapBuffer(*raw)) gameDelete(raw->data());
+    auto* const raw = ::new (static_cast<void*>(storage)) std::string(getNameTag(actor));
+    std::string copy;
+    auto const  size = raw->size();
+    bool const  heap = usesHeapBuffer(*raw);
+    auto const* data = raw->data();
+    // A different libc++ layout or a bad return value shows up as an implausible size or pointer:
+    // treat it as an empty name instead of reading or freeing it.
+    if (size <= kMaxNameTagBytes && (!heap || plausible(data))) copy.assign(data, size);
+    if (heap && gameDelete && plausible(data)) gameDelete(const_cast<char*>(data));
     // raw is not destroyed: its buffer, if any, has just been released.
     return copy;
 }
 
 std::string displayName(void* actor, bool player) {
-    // The player name is only copied; the game keeps ownership of the original.
-    std::string name = player ? *reinterpret_cast<std::string const*>(static_cast<std::byte const*>(actor) +
-                                                                      offsets::PlayerName)
-                              : nameTag(actor);
+    std::string name;
+    if (player) {
+        // The player name is only copied; the game keeps ownership of the original.
+        auto const* raw  = reinterpret_cast<std::string const*>(static_cast<std::byte const*>(actor) + offsets::PlayerName);
+        auto const  size = raw->size();
+        bool const  heap = usesHeapBuffer(*raw);
+        auto const* data = raw->data();
+        if (size <= kMaxNameTagBytes && (!heap || plausible(data))) name.assign(data, size);
+    } else {
+        name = nameTag(actor);
+    }
     sanitizeLabel(name, kMaxNameBytes);
     return name;
 }
 
 std::string formatNumber(float value) {
-    // Same as the Windows build, which shows whole hit points.
-    return std::to_string(static_cast<int>(std::ceil(value - 0.001f)));
+    // Same as the Windows build, which shows whole hit points. A living mob with a tiny positive
+    // value is shown as at least 1, never 0.
+    return std::to_string(std::max(1, static_cast<int>(std::ceil(value - 0.001f))));
 }
 
 void collect(void* player) {
@@ -239,15 +270,28 @@ void collect(void* player) {
     static auto const fetchNearby = function<FetchNearbyFn>(Id::ActorFetchNearbyActorsSorted);
     static auto const isPlayer    = function<ActorTestFn>(Id::ActorIsPlayer);
     static auto const isInvisible = function<ActorTestFn>(Id::ActorIsInvisible);
+    if (!fetchNearby) return;
 
-    auto const  now      = Clock::now();
-    auto const* rotation = field<void const*>(player, ActorRotation);
-    Camera      view;
-    Settings    config;
+    auto const  now = Clock::now();
+    bool        haveRotation = false;
+    float       pitch = 0, yaw = 0;
+    // Read the rotation component here, on the tick thread, and share only the two floats.
+    if (plausible(player)) {
+        auto const* rotation = field<void const*>(player, ActorRotation);
+        if (plausible(rotation)) {
+            pitch = field<float>(rotation, 0);
+            yaw   = field<float>(rotation, 4);
+            haveRotation = std::isfinite(pitch) && std::isfinite(yaw);
+        }
+    }
+    Camera   view;
+    Settings config;
     {
         std::lock_guard lock(stateLock);
-        playerRotation = plausible(rotation) ? rotation : nullptr;
-        playerTicked   = now;
+        playerPitch    = pitch;
+        playerYaw      = yaw;
+        hasRotation    = haveRotation;
+        rotationTicked = now;
         view           = camera;
         config         = settings;
     }
@@ -263,25 +307,32 @@ void collect(void* player) {
     struct Release {
         NearbyVector& vector;
         ~Release() {
-            if (vector.begin) gameDelete(vector.begin);
+            if (vector.begin && gameDelete) gameDelete(vector.begin);
         }
     } release{result};
-    if (!result.begin || result.end < result.begin) {
+    auto const beginAddress = reinterpret_cast<std::uintptr_t>(result.begin);
+    auto const endAddress   = reinterpret_cast<std::uintptr_t>(result.end);
+    auto const entryBytes   = endAddress >= beginAddress ? endAddress - beginAddress : 0;
+    if (!beginAddress || entryBytes % sizeof(NearbyEntry) != 0 ||
+        entryBytes / sizeof(NearbyEntry) > kMaxNearbyEntries) {
         std::lock_guard lock(stateLock);
         snapshot.reset();
         return;
     }
+    auto const  entryCount = entryBytes / sizeof(NearbyEntry);
 
-    auto next = std::make_shared<Snapshot>(Snapshot{dimension, now, {}});
+    auto next = std::make_shared<Snapshot>(Snapshot{now, {}});
     float const limitSquared = config.maxDistance * config.maxDistance;
-    std::size_t checks = 0;
-    for (auto const* entry = result.begin; entry != result.end && checks < kMaxVisibilityChecks; ++entry) {
-        void* actor = entry->actor;
+    // Count every entry examined, not just the ones that got as far as health/occlusion, so the
+    // bound also limits work on a dense actor list.
+    auto const examined = std::min(entryCount, kMaxVisibilityChecks);
+    for (std::size_t index = 0; index < examined; ++index) {
+        void* actor = result.begin[index].actor;
         if (!plausible(actor) || actor == player || field<void*>(actor, ActorDimension) != dimension) continue;
-        bool const playerActor = isPlayer(actor);
+        bool const playerActor = isPlayer ? isPlayer(actor) : false;
         if (playerActor ? !config.showPlayers : !(field<std::uint32_t>(actor, ActorCategories) & kMobCategory))
             continue;
-        if (isInvisible(actor)) continue;
+        if (isInvisible && isInvisible(actor)) continue;
         auto const* state = field<std::byte const*>(actor, ActorStateVector);
         auto const* shape = field<std::byte const*>(actor, ActorAABBShape);
         if (!plausible(state) || !plausible(shape)) continue;
@@ -294,7 +345,6 @@ void collect(void* player) {
 
         auto health = actorHealth(actor);
         if (!health && !playerActor) continue;
-        ++checks;
         auto const sample = [&](float height) {
             return Vec3{anchor.x, min.y + (max.y - min.y) * height, anchor.z};
         };
@@ -311,7 +361,14 @@ void collect(void* player) {
             numbers  = formatNumber(current) + "/" + formatNumber(health->max);
         }
         auto name = displayName(actor, playerActor);
+        if (!name.empty()) {
+            // Reserve room for "  " and the health numbers, then keep the whole label inline.
+            auto const reserved = numbers.size() + 2;
+            if (reserved < kMaxInlineLabelBytes) sanitizeLabel(name, kMaxInlineLabelBytes - reserved);
+            else name.clear();
+        }
         auto text = name.empty() ? numbers : name + "  " + numbers;
+        if (text.size() > kMaxInlineLabelBytes) sanitizeLabel(text, kMaxInlineLabelBytes);
 
         Vec3 const position = field<Vec3>(state, 0), previous = field<Vec3>(state, 12);
         Vec3 const motion   = finite(position) && finite(previous) ? position - previous : Vec3{0, 0, 0};
@@ -342,23 +399,23 @@ void renderLevel(void* renderer, void* context, void* view) {
     if (!finite(position)) return;
     auto const      now = Clock::now();
     std::lock_guard lock(stateLock);
-    // No recent tick (the world was left, or a new one has not ticked yet): the player and its
-    // components may be gone, so the captured pointer is dropped instead of read.
-    if (!playerRotation || now - playerTicked > kSnapshotLifetime) {
-        playerRotation = nullptr;
+    // No recent tick (the world was left, or a new one has not ticked yet): the copied rotation
+    // may belong to a previous player, so drop it and wait for a fresh tick.
+    if (!hasRotation || now - rotationTicked > kSnapshotLifetime) {
+        hasRotation = false;
         return;
     }
     camera.position = position;
-    camera.pitch    = field<float>(playerRotation, 0);
-    camera.yaw      = field<float>(playerRotation, 4);
+    camera.pitch    = playerPitch;
+    camera.yaw      = playerYaw;
     camera.captured = now;
     ++camera.frame;
 }
 
-float fov(void* self, float delta, int world) {
+float fov(void* self, float delta, bool enableVariableFOV) {
     Guard guard;
-    float const value = fovOriginal(self, delta, world);
-    if (active && world && std::isfinite(value) && value > 1 && value < 179) {
+    float const value = fovOriginal(self, delta, enableVariableFOV);
+    if (active && std::isfinite(value) && value > 1 && value < 179) {
         std::lock_guard lock(stateLock);
         camera.fov = value;
     }
@@ -376,7 +433,7 @@ int perspective(void* self) {
 }
 
 void drawText(void* ctx, void* font, Area const& area, std::string&& text, Color const& color, float alpha,
-              std::uint8_t alignment, Measure const& measure, Caret const& caret) {
+              std::int32_t alignment, Measure const& measure, Caret const& caret) {
     Guard guard;
     if (active && !drawing) {
         fontContext = ctx;
@@ -390,6 +447,7 @@ void render(void* ctx, void* font) {
     static auto const lineLength = function<LineLengthFn>(Id::MinecraftUIRenderContextGetLineLength);
     static auto const fill       = function<FillFn>(Id::MinecraftUIRenderContextFillRectangle);
     static auto const flush      = function<FlushFn>(Id::MinecraftUIRenderContextFlushText);
+    if (!clipping || !lineLength || !fill || !flush) return;
 
     Camera                          view;
     std::shared_ptr<Snapshot const> labels;
@@ -433,8 +491,9 @@ void render(void* ctx, void* font) {
               [](auto const& a, auto const& b) { return a.point.depth > b.point.depth; });
     for (auto const& [label, point] : projected) {
         float const scale     = labelScale(height, view.fov, point.depth);
-        float const textWidth = lineLength(ctx, font, label->text, scale, false);
-        float const halfWidth = std::max(25 * scale, (std::isfinite(textWidth) ? textWidth : 0) * 0.5f + 3);
+        int const   measured  = lineLength(ctx, font, label->text, scale, false);
+        float const textWidth = measured > 0 ? static_cast<float>(measured) : 0.0f;
+        float const halfWidth = std::max(25 * scale, textWidth * 0.5f + 3);
         float const x0 = point.x - halfWidth, x1 = point.x + halfWidth;
         float const y1 = point.y, y0 = y1 - 14 * scale;
         if (x0 < 0 || x1 > width || y0 < 0 || y1 > height) continue;
@@ -449,6 +508,8 @@ void render(void* ctx, void* font) {
         }
         if (split < trackRight)
             fill(ctx, {split, trackRight, trackTop, trackBottom}, {59 / 255.f, 62 / 255.f, 66 / 255.f, 1}, 1);
+        // label->text is capped to kMaxInlineLabelBytes, so this temporary stays in libc++'s SSO
+        // buffer: the game never has to free a heap buffer owned by this library's allocator.
         drawOriginal(ctx, font, {x0, x1, y0 + scale, trackTop}, std::string(label->text), {1, 1, 1, 1}, 1, 2,
                      Measure{scale, 0, true, false, false, 2}, Caret{0, false});
         // Flush per label so a nearer label's background covers farther text.
@@ -486,23 +547,35 @@ Hook hooks[]{
     binding(Id::MinecraftUIRenderContextFinish, finish, finishOriginal),
 };
 
-bool stop() {
-    active = false;
-    while (inFlight.load()) std::this_thread::yield();
-    bool ok = true;
-    for (auto& hook : hooks) {
-        if (!hook.installed) continue;
-        if (pl::memory::unhook(reinterpret_cast<void*>(resolve(hook.id)), hook.callback)) hook.installed = false;
-        else ok = false;
-    }
-    while (inFlight.load()) std::this_thread::yield();
+void resetState() {
     std::lock_guard lock(stateLock);
     snapshot.reset();
     camera         = {};
-    playerRotation = nullptr;
-    playerTicked   = {};
+    playerPitch    = 0;
+    playerYaw      = 0;
+    hasRotation    = false;
+    rotationTicked = {};
     drawnFrame     = 0;
-    return ok;
+}
+
+// preloader's unhook() rewrites the target's prologue without suspending other threads, so a
+// detour must never be removed while the game could enter it. LeviLauncher keeps loaded mod
+// libraries mapped and preloader never dlclose()s them, so disable/unload leaves the detours in
+// place and only turns the callbacks into pass-through by clearing `active`. This also removes
+// the unhook-vs-execution race.
+bool stop() {
+    active = false;
+    // disable/unload from inside this mod's own hook: cannot wait for ourselves, and the detours
+    // stay installed, so leave the state alone (the callbacks are pass-through while inactive).
+    if (hookDepth > 0) return true;
+    auto const deadline = Clock::now() + 500ms;
+    while (inFlight.load(std::memory_order_acquire) && Clock::now() < deadline) std::this_thread::yield();
+    if (inFlight.load(std::memory_order_acquire)) {
+        NEAT_LOG(ANDROID_LOG_WARN, "Disable deferred: hook callbacks still running");
+        return true;
+    }
+    resetState();
+    return true;
 }
 
 // Minimal reader for the flat config.json this mod writes.
@@ -513,10 +586,12 @@ std::optional<std::string> jsonValue(std::string const& json, std::string_view k
     at = json.find(':', at + quoted.size());
     if (at == std::string::npos) return std::nullopt;
     auto const begin = json.find_first_not_of(" \t\r\n", at + 1);
-    auto const end   = json.find_first_of(",}\r\n", begin);
-    if (begin == std::string::npos) return std::nullopt;
+    if (begin == std::string::npos || begin >= json.size() || json[begin] == ',' || json[begin] == '}')
+        return std::nullopt;
+    auto const end = json.find_first_of(",}\r\n", begin);
     auto value = json.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
+    if (value.empty()) return std::nullopt;
     return value;
 }
 
@@ -532,7 +607,9 @@ Settings loadSettings(std::filesystem::path const& directory) {
     if (auto value = jsonValue(json, "maxDistance")) {
         char* end = nullptr;
         float const distance = std::strtof(value->c_str(), &end);
-        if (end != value->c_str() && std::isfinite(distance)) result.maxDistance = std::clamp(distance, 4.0f, 48.0f);
+        while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (end != value->c_str() && end && *end == '\0' && std::isfinite(distance))
+            result.maxDistance = std::clamp(distance, 4.0f, 48.0f);
     }
     return result;
 }
@@ -548,8 +625,6 @@ public:
     bool load(pl::mod::ModContext&) { return true; }
     bool enable(pl::mod::ModContext& context) {
         if (active) return true;
-        for (auto& hook : hooks)
-            if (hook.installed) return false;
         auto const      directory = context.configDir();
         std::error_code error;
         std::filesystem::create_directories(directory, error);
@@ -580,22 +655,26 @@ public:
             NEAT_LOG(ANDROID_LOG_ERROR, "operator delete not found in libminecraftpe.so");
             return false;
         }
+        resetState();
         {
             std::lock_guard lock(stateLock);
             settings = loaded;
         }
-        active = true;
+        // Detours left installed by an earlier disable are reused; only install missing ones.
+        // `active` stays false until all hooks are in place, so callbacks are pass-through.
         for (auto& hook : hooks) {
+            if (hook.installed) continue;
             if (pl::memory::hook(reinterpret_cast<void*>(resolve(hook.id)), hook.callback, hook.original,
                                  pl::memory::HookPriority::Normal)
                 != 0) {
                 auto const name = signatureName(hook.id);
                 NEAT_LOG(ANDROID_LOG_ERROR, "Hook failed %.*s", static_cast<int>(name.size()), name.data());
-                stop();
                 return false;
             }
             hook.installed = true;
         }
+        layoutWarned = false;
+        active = true;
         NEAT_LOG(ANDROID_LOG_INFO, "Health bars enabled (max distance %.0f)", loaded.maxDistance);
         return true;
     }

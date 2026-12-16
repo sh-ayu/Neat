@@ -42,17 +42,20 @@ constexpr std::uint32_t IndexMask = 0x3FFFF, GenerationMask = 0xFFFC0000, NullEn
 constexpr std::size_t MaxBuckets = std::size_t{1} << 20, MaxPages = std::size_t{1} << 16;
 
 // AttributesComponent { BaseAttributeMap { brstd::flat_map<uint, AttributeInstance> (keys vector,
-// values vector) } }. AttributeInstance is 0x80 bytes with mAttribute at 0, mCurrentMaxValue at
-// 0x70 and mCurrentValue at 0x74. Attribute holds its id at 4 and the FNV-1a 64 hash of its name at 8.
+// values vector) } }. AttributeInstance is polymorphic (virtual destructor and tick), so on arm64
+// the Itanium ABI puts the vptr first: 0x88 bytes, mAttribute at 0x8, mCurrentMaxValue at 0x78 and
+// mCurrentValue at 0x7C (LeviLamina 26.60 AttributeInstance.h layouts). Attribute is not
+// polymorphic: its id is at 4 and the HashedString FNV-1 hash of its name is at 8.
 constexpr std::size_t MapKeys = 0x0, MapKeysEnd = 0x8, MapValues = 0x18, MapValuesEnd = 0x20;
 constexpr std::size_t MapBytes = MapValuesEnd + sizeof(void*); // bytes read from the component
-constexpr std::size_t AttributeInstanceSize = 0x80, MaxAttributes = 64;
-constexpr std::size_t InstanceAttribute = 0x0, InstanceMax = 0x70, InstanceCurrent = 0x74;
+constexpr std::size_t AttributeInstanceSize = 0x88, MaxAttributes = 64;
+constexpr std::size_t InstanceAttribute = 0x8, InstanceMax = 0x78, InstanceCurrent = 0x7C;
 constexpr std::size_t AttributeIdValue = 0x4, AttributeNameHash = 0x8;
+constexpr std::size_t MaxNodes = std::size_t{1} << 20;
 } // namespace layout
 
 constexpr std::uint32_t kAttributesComponent = fnv1a32("AttributesComponent");
-constexpr std::uint64_t kHealthName          = fnv1a64("minecraft:health");
+constexpr std::uint64_t kHealthName          = hashedString64("minecraft:health");
 
 // sizeof(AttributesComponent) on arm64 is not confirmed. The LeviLamina header gives 80 bytes
 // for Windows, where BaseAttributeMap ends with an 8-byte member function pointer; the Itanium
@@ -77,10 +80,20 @@ inline Slot componentSlot(void const* context, std::uint32_t id) {
     auto const* bucketsEnd = field<std::size_t const*>(registry, RegistryBucketsEnd);
     auto const* nodes      = field<std::byte const*>(registry, RegistryNodes);
     auto const* nodesEnd   = field<std::byte const*>(registry, RegistryNodesEnd);
-    if (!plausible(buckets) || bucketsEnd <= buckets || !plausible(nodes) || nodesEnd <= nodes) return {};
-    auto const bucketCount = static_cast<std::size_t>(bucketsEnd - buckets);
-    auto const nodeCount   = static_cast<std::size_t>(nodesEnd - nodes) / NodeSize;
+    if (!plausible(buckets) || !plausible(nodes)) return {};
+    auto const bucketsAddress = reinterpret_cast<std::uintptr_t>(buckets);
+    auto const bucketsEndAddress = reinterpret_cast<std::uintptr_t>(bucketsEnd);
+    auto const nodesAddress = reinterpret_cast<std::uintptr_t>(nodes);
+    auto const nodesEndAddress = reinterpret_cast<std::uintptr_t>(nodesEnd);
+    if (bucketsEndAddress <= bucketsAddress || nodesEndAddress <= nodesAddress) return {};
+    auto const bucketsBytes = bucketsEndAddress - bucketsAddress;
+    if (bucketsBytes % sizeof(std::size_t) != 0) return {};
+    auto const bucketCount = bucketsBytes / sizeof(std::size_t);
+    auto const nodesBytes  = nodesEndAddress - nodesAddress;
     if (bucketCount > MaxBuckets || (bucketCount & (bucketCount - 1))) return {};
+    if (nodesBytes % NodeSize != 0) return {};
+    auto const nodeCount = nodesBytes / NodeSize;
+    if (nodeCount > MaxNodes) return {};
     void const* storage = nullptr;
     auto        index   = buckets[(bucketCount - 1) & id];
     for (auto remaining = nodeCount; remaining && index < nodeCount; --remaining) {
@@ -99,8 +112,11 @@ inline Slot componentSlot(void const* context, std::uint32_t id) {
     auto const page = [&](std::size_t begin, std::size_t end, std::size_t at) -> std::byte const* {
         auto const* first = field<std::byte const* const*>(storage, begin);
         auto const* last  = field<std::byte const* const*>(storage, end);
-        if (!plausible(first) || last <= first) return nullptr;
-        auto const count = static_cast<std::size_t>(last - first);
+        if (!plausible(first)) return nullptr;
+        auto const firstAddress = reinterpret_cast<std::uintptr_t>(first);
+        auto const lastAddress  = reinterpret_cast<std::uintptr_t>(last);
+        if (lastAddress <= firstAddress) return nullptr;
+        auto const count = (lastAddress - firstAddress) / sizeof(void*);
         if (count > MaxPages || at >= count) return nullptr;
         auto const* entry = first[at];
         return plausible(entry) ? entry : nullptr;
@@ -129,10 +145,17 @@ inline MapCheck readMap(void const* map, Health& out, std::size_t& keyCount) {
     auto const* keysEnd   = field<std::uint32_t const*>(map, MapKeysEnd);
     auto const* values    = field<std::byte const*>(map, MapValues);
     auto const* valuesEnd = field<std::byte const*>(map, MapValuesEnd);
-    if (!plausible(keys) || keysEnd <= keys || !plausible(values) || valuesEnd <= values) return MapCheck::Bad;
-    auto const count = static_cast<std::size_t>(keysEnd - keys);
+    if (!plausible(keys) || !plausible(values)) return MapCheck::Bad;
+    auto const keysAddress      = reinterpret_cast<std::uintptr_t>(keys);
+    auto const keysEndAddress   = reinterpret_cast<std::uintptr_t>(keysEnd);
+    auto const valuesAddress    = reinterpret_cast<std::uintptr_t>(values);
+    auto const valuesEndAddress = reinterpret_cast<std::uintptr_t>(valuesEnd);
+    if (keysEndAddress <= keysAddress || valuesEndAddress <= valuesAddress) return MapCheck::Bad;
+    auto const keyBytes = keysEndAddress - keysAddress;
+    if (keyBytes % sizeof(std::uint32_t) != 0) return MapCheck::Bad;
+    auto const count = keyBytes / sizeof(std::uint32_t);
     keyCount = count;
-    if (count > MaxAttributes || static_cast<std::size_t>(valuesEnd - values) != count * AttributeInstanceSize)
+    if (count > MaxAttributes || valuesEndAddress - valuesAddress != count * AttributeInstanceSize)
         return MapCheck::Bad;
     for (std::size_t i = 0; i < count; ++i) {
         auto const* instance  = values + i * AttributeInstanceSize;

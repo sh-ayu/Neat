@@ -18,28 +18,38 @@ Run the build from the repository’s `android/` directory on `android-port`. Pa
   entity's `AttributesComponent`, and stores at most 24 labels.
 - Health: `AttributesComponent` is looked up in the entity registry (component id =
   FNV-1a 32 of the type name, as BedrockTools does). The attribute whose name hash is
-  FNV-1a 64 of `minecraft:health` gives current and max. The map is checked first
-  (values = keys x 0x80 bytes, each attribute's id equals its key); on failure no bar is drawn.
-  The component size on arm64 is expected to be 0x58 and 0x50 is tried as a fallback.
-  The parsing lives in `src/HealthReader.hpp`. Every registry and page pointer is checked
-  before it is followed. While the size is unknown, a probe that could run past a page of
-  0x50-byte slots is skipped, and a size is learned only when it gives a valid map and the
-  other size was probed and failed (slot 10 at 0x58 is exactly slot 11 at 0x50, another mob).
-- Threads: the player object is only read on the tick thread. The render hook reads the rotation
-  component captured by the last tick, and only while that tick is under 250 ms old, so it never
-  follows a player pointer left over from a world that was closed.
-- Name tags: `Actor::getNameTag` returns a string built by the game (sret). It is copied and a heap
-  buffer is released with libminecraftpe.so's `operator delete`, like the nearby-actor list.
-- Occlusion: a ray from the camera to 85% and 50% of the mob's height is stepped every
-  quarter block through `BlockSource::isSolidBlockingBlock`; the label is hidden when both
-  are blocked (the Windows build uses the same two samples).
+  `HashedString::computeHash` (multiply-then-XOR FNV-1, 0 for empty) of `minecraft:health` gives
+  current and max. On arm64 `AttributeInstance` is polymorphic (vptr at 0), so it is 0x88 bytes
+  with `mAttribute` at 0x8, `mCurrentMaxValue` at 0x78 and `mCurrentValue` at 0x7C. The map is
+  checked first (values = keys x 0x88 bytes, each attribute's id equals its key); on failure no
+  bar is drawn. The component size on arm64 is expected to be 0x58 and 0x50 is tried as a
+  fallback. Host tests spell out the offsets and hash independently so a wrong implementation
+  constant fails the test. The parsing lives in `src/HealthReader.hpp`. Every registry and page
+  pointer is checked before it is followed, and node/page counts are capped. While the size is
+  unknown, a probe that could run past a page of 0x50-byte slots is skipped, and a size is learned
+  only when it gives a valid map and the other size was probed and failed (slot 10 at 0x58 is
+  exactly slot 11 at 0x50, another mob).
+- Threads: the player object and its rotation component are only touched on the tick thread.
+  Only the pitch/yaw floats are copied under the lock; the render hook reads those copied values,
+  and only while the last tick is under 250 ms old, so it never follows a player pointer.
+- Name tags: `Actor::getNameTag` returns a string built by the game (sret). Size and pointer are
+  validated before copying, and a heap buffer is released with libminecraftpe.so's
+  `operator delete`, like the nearby-actor list.
+- Occlusion: a ray from the camera to 85% and 50% of the mob's height is stepped every half
+  block (capped at 128 steps) through `BlockSource::isSolidBlockingBlock`; the label is hidden
+  when both are blocked (the Windows build uses the same two samples). At most 64 actor entries
+  are examined per tick, and the actor list length is capped.
 - Camera: `LevelRenderer::renderLevel` gives the camera position, the local player's rotation
-  gives the direction, `getFov` gives the field of view (treated as vertical) and
-  `getPerspective` value 2 flips to the front view.
+  gives the direction, `getFov(float, bool enableVariableFOV)` gives the field of view (treated
+  as vertical; `getLineLength` returns int) and `getPerspective` value 2 flips to the front view.
 - Drawing: in `MinecraftUIRenderContext` `Finish` of the first full-screen UI pass after each
   world frame, with the font captured from `drawText`. Same colours and scale rule as Windows.
+  Text alignment is passed as a 32-bit `ui::TextAlignment`.
 - Labels: name tag (or player name) then `current/max`; `HP current/max` when the mob has no
-  name. The Windows build shows the mob type name and armour; neither is available here yet.
+  name. Labels are capped to 22 bytes so they stay inside libc++'s small-string buffer; the
+  temporary passed to `drawText(std::string&&)` therefore carries no heap buffer allocated by
+  this library's statically linked libc++ (cross-allocator free no longer applies). The Windows
+  build shows the mob type name and armour; neither is available here yet.
 
 ## Configuration
 
@@ -103,7 +113,29 @@ The ARM64 package was rebuilt from this worktree and checked on the host. Device
   name truncation could split a UTF-8 character.
 - Checks: `xmake test -P .` with MSVC 14.50 (/W4, no warnings): HealthReaderTest 42 checks and
   ProjectionTest passed. NDK r28c `xmake build -P . -r -v`: no warnings, `verify.py` passed.
-- Still open: label strings this mod passes to `drawText` (`std::string&&`) are allocated by this
-  library; if the game takes them over and its allocator is not malloc-based, long labels (over 22
-  bytes) would be freed by the wrong allocator. `stop()` waits for hooks in flight, so it would
-  hang if a mod disable ever ran from inside one of the hooked calls. Neither seen; no device test.
+- Still open: nothing has run on a device yet. `pl::memory::hook` detours are left installed after
+  disable/unload on purpose (preloader's `unhook` rewrites the prologue without suspending threads,
+  and LeviLauncher keeps loaded libraries mapped); callbacks pass through while `active` is false.
+  Disabling from inside one of this mod's own hooks clears `active` and returns without waiting.
+
+## Review fixes (2026-12-16, no device)
+
+- Fixed: `AttributeInstance` layout lacked the arm64 vptr (now 0x88 / attribute 0x8 / max 0x78 /
+  current 0x7C); tests use independent literal offsets.
+- Fixed: health attribute name hash used FNV-1a instead of `HashedString` FNV-1; now
+  `0xB1A77EE7B920668E`, pinned by static_assert and test.
+- Fixed: `getLineLength` return type is `int`; `getFov` third argument is `bool`, not a world flag;
+  text alignment is 32-bit.
+- Fixed: rotation is copied to floats on the tick thread instead of sharing a player pointer with
+  the render thread; hook installation sets `active` only after all hooks succeed; no unhook race.
+- Fixed: name-tag and player-name strings are validated before copy; label strings are capped to
+  22 bytes (SSO) so `drawText` never receives a heap buffer owned by this library.
+- Fixed: node/page count caps and integer pointer comparisons; strict actor-entry bound; half-block
+  occlusion steps; minimum displayed HP of 1; strict number parsing for config.
+- Checks: host MSVC `/W4` HealthReaderTest 42 checks and ProjectionTest passed; NDK r28c release
+  build (no warnings), `verify.py` passed: 4 PT_LOAD 16 KiB aligned, NEEDED liblog/libdl/
+  libpreloader/libm/libc, manifest 1.26.70.x. The link command uses `-static-libstdc++ -lc++abi`
+  even though `set_runtimes("c++_shared")` is configured. No device test.
+- Known limitation (low): `sanitizeLabel` replaces control characters and truncates on UTF-8
+  boundaries, but leaves malformed UTF-8 bytes and `§` formatting codes as supplied by the server.
+  `-fvisibility=hidden` was not added because `PLGetModRegistration` must stay visible to preloader.

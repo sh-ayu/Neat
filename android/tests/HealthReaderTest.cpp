@@ -15,6 +15,19 @@
 using namespace neat::android;
 namespace L = neat::android::layout;
 
+// Expected values from the LeviLamina 26.60 headers and HashedString::computeHash, spelled out
+// here so a wrong constant in the implementation cannot make the fake world agree with it.
+namespace TL {
+constexpr std::size_t AttributeInstanceSize = 0x88;
+constexpr std::size_t InstanceAttribute = 0x8, InstanceMax = 0x78, InstanceCurrent = 0x7C;
+constexpr std::uint64_t HealthName = 0xB1A77EE7B920668Eull;
+} // namespace TL
+static_assert(L::AttributeInstanceSize == TL::AttributeInstanceSize);
+static_assert(L::InstanceAttribute == TL::InstanceAttribute);
+static_assert(L::InstanceMax == TL::InstanceMax);
+static_assert(L::InstanceCurrent == TL::InstanceCurrent);
+static_assert(kHealthName == TL::HealthName);
+
 static int failures = 0, checks = 0;
 static void check(bool ok, char const* what) {
     ++checks;
@@ -47,10 +60,10 @@ struct World {
     explicit World(std::size_t stride, std::size_t tail = 0) : stride(stride) {
         healthAttribute = make(16);
         healthAttribute->put<std::uint32_t>(L::AttributeIdValue, 7);
-        healthAttribute->put<std::uint64_t>(L::AttributeNameHash, kHealthName);
+        healthAttribute->put<std::uint64_t>(L::AttributeNameHash, TL::HealthName);
         speedAttribute = make(16);
         speedAttribute->put<std::uint32_t>(L::AttributeIdValue, 3);
-        speedAttribute->put<std::uint64_t>(L::AttributeNameHash, fnv1a64("minecraft:movement"));
+        speedAttribute->put<std::uint64_t>(L::AttributeNameHash, hashedString64("minecraft:movement"));
 
         page        = make(L::PackedPage * stride + tail);
         packedPages = make(8);
@@ -88,17 +101,17 @@ struct World {
         auto* keys = make(8);
         keys->put<std::uint32_t>(0, 3);
         keys->put<std::uint32_t>(4, options.healthKey);
-        auto* values = make(2 * L::AttributeInstanceSize + options.extraValueBytes);
-        values->put(L::InstanceAttribute, speedAttribute->data());
-        auto const second = L::AttributeInstanceSize;
-        values->put(second + L::InstanceAttribute, (options.withHealth ? healthAttribute : speedAttribute)->data());
-        values->put(second + L::InstanceMax, max);
-        values->put(second + L::InstanceCurrent, current);
+        auto* values = make(2 * TL::AttributeInstanceSize + options.extraValueBytes);
+        values->put(TL::InstanceAttribute, speedAttribute->data());
+        auto const second = TL::AttributeInstanceSize;
+        values->put(second + TL::InstanceAttribute, (options.withHealth ? healthAttribute : speedAttribute)->data());
+        values->put(second + TL::InstanceMax, max);
+        values->put(second + TL::InstanceCurrent, current);
         if (!options.withHealth) keys->put<std::uint32_t>(4, 3);
         page->put(offset + L::MapKeys, keys->data());
         page->put(offset + L::MapKeysEnd, keys->data() + 8);
         page->put(offset + L::MapValues, values->data());
-        page->put(offset + L::MapValuesEnd, values->data() + 2 * L::AttributeInstanceSize + options.extraValueBytes);
+        page->put(offset + L::MapValuesEnd, values->data() + 2 * TL::AttributeInstanceSize + options.extraValueBytes);
     }
 
     // Registers `entity` (index below SparsePage) at `slot` of the page and writes its map.

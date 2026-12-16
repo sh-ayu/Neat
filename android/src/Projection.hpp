@@ -83,14 +83,17 @@ constexpr std::uint32_t fnv1a32(std::string_view text) {
     return hash;
 }
 
-constexpr std::uint64_t fnv1a64(std::string_view text) {
+// HashedString::computeHash (LeviLamina HashedString.h): multiply-then-XOR FNV-1, and 0 for empty.
+constexpr std::uint64_t hashedString64(std::string_view text) {
+    if (text.empty()) return 0;
     std::uint64_t hash = 0xCBF29CE484222325ull;
-    for (char c : text) hash = (hash ^ static_cast<unsigned char>(c)) * 0x100000001B3ull;
+    for (char c : text) hash = static_cast<unsigned char>(c) ^ (0x100000001B3ull * hash);
     return hash;
 }
 
 // BedrockTools' component ids are FNV-1a 32 of the component type name.
 static_assert(fnv1a32("ActorEquipmentComponent") == 0xB06141A9u);
 static_assert(fnv1a32("MoveInputComponent") == 0x018B1887u);
+static_assert(hashedString64("minecraft:health") == 0xB1A77EE7B920668Eull);
 
 } // namespace neat::android

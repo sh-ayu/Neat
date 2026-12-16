@@ -52,6 +52,7 @@ struct Pattern {
     std::size_t                size         = 0;
     std::size_t                anchorOffset = 0;
     std::uint32_t              anchor       = 0;
+    bool                       hasAnchor    = false;
     std::vector<FixedByte>     fixedBytes;
 };
 
@@ -76,9 +77,10 @@ Pattern compile(SignatureDefinition const& definition) {
         }
         ++result.size;
         if (result.size % instructionSize == 0) {
-            if (fixedCount == instructionSize && result.anchor == 0) {
+            if (fixedCount == instructionSize && !result.hasAnchor) {
                 result.anchor       = word;
                 result.anchorOffset = result.size - instructionSize;
+                result.hasAnchor    = true;
             }
             word       = 0;
             fixedCount = 0;
@@ -86,7 +88,7 @@ Pattern compile(SignatureDefinition const& definition) {
         if (end == std::string_view::npos) break;
         pattern.remove_prefix(end + 1);
     }
-    if (result.size % instructionSize != 0) return {};
+    if (result.size % instructionSize != 0) return Pattern{};
     return result;
 }
 
@@ -94,7 +96,7 @@ struct Scan {
     explicit Scan(std::string_view name) : library(name), buckets(bucketCount) {
         for (auto const& definition : definitions) {
             auto pattern = compile(definition);
-            if (pattern.anchor) buckets[bucket(pattern.anchor)].push_back(std::move(pattern));
+            if (pattern.hasAnchor) buckets[bucket(pattern.anchor)].push_back(std::move(pattern));
         }
     }
 
