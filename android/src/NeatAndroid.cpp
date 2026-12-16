@@ -2,8 +2,10 @@
 // ABI, offsets and the entity-registry lookup are adapted from QYCottage/BedrockTools
 // (MIT, Copyright (c) 2026 RadiantByte, commit 4e44324d). See THIRD_PARTY_NOTICES.md.
 // The attribute layout follows the LeviLamina 26.60 headers and is checked at run time.
+#include "HealthReader.hpp"
 #include "Projection.hpp"
 #include "Signatures.hpp"
+#include "Text.hpp"
 
 #include <android/log.h>
 #include <dlfcn.h>
@@ -25,6 +27,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -53,44 +56,14 @@ constexpr std::size_t PlayerName           = 0xB40;
 constexpr std::size_t DimensionBlockSource = 208;
 constexpr std::size_t LevelRendererPlayer  = 0x440;
 constexpr std::size_t CameraPosition       = 0x61C;
-
-constexpr std::size_t ContextRegistry = 0x8, ContextEntity = 0x10;
-constexpr std::size_t RegistryBuckets = 0x38, RegistryBucketsEnd = 0x40;
-constexpr std::size_t RegistryNodes = 0x50, RegistryNodesEnd = 0x58;
-constexpr std::size_t StorageSparse = 0x8, StorageSparseEnd = 0x10;
-constexpr std::size_t StoragePayload = 0x50, StoragePayloadEnd = 0x58;
-constexpr std::size_t SparsePage = 2048, PackedPage = 128;
-constexpr std::uint32_t IndexMask = 0x3FFFF, GenerationMask = 0xFFFC0000;
-
-// LeviLamina 26.60 headers: AttributesComponent { BaseAttributeMap { brstd::flat_map<uint,
-// AttributeInstance> (keys vector, values vector) } }. AttributeInstance is 0x80 bytes with
-// mAttribute at 0, mCurrentMaxValue at 0x70 and mCurrentValue at 0x74. Attribute holds its
-// id at 4 and the FNV-1a 64 hash of its name at 8 (HashedString::mStrHash).
-constexpr std::size_t MapKeys = 0x0, MapKeysEnd = 0x8, MapValues = 0x18, MapValuesEnd = 0x20;
-constexpr std::size_t AttributeInstanceSize = 0x80;
-constexpr std::size_t InstanceAttribute = 0x0, InstanceMax = 0x70, InstanceCurrent = 0x74;
-constexpr std::size_t AttributeIdValue = 0x4, AttributeNameHash = 0x8;
 } // namespace offsets
 
-constexpr std::uint32_t kAttributesComponent = fnv1a32("AttributesComponent");
-constexpr std::uint64_t kHealthName          = fnv1a64("minecraft:health");
 constexpr int           kMobActorType        = 0x100;
 constexpr std::uint32_t kMobCategory         = 2;
 constexpr auto          kSnapshotLifetime    = 250ms;
 constexpr std::size_t   kMaxVisibilityChecks = 64;
 constexpr std::size_t   kMaxLabels           = 24;
-
-template <class T>
-T field(void const* base, std::size_t offset) {
-    T value;
-    std::memcpy(&value, static_cast<std::byte const*>(base) + offset, sizeof(T));
-    return value;
-}
-
-bool plausible(void const* pointer) {
-    auto const address = reinterpret_cast<std::uintptr_t>(pointer);
-    return address >= 0x10000 && address % alignof(void*) == 0;
-}
+constexpr std::size_t   kMaxNameBytes        = 64;
 
 // ---------------------------------------------------------------------------------------------
 // Game functions and hooks.
@@ -143,7 +116,8 @@ FovFn         fovOriginal{};
 PerspectiveFn perspectiveOriginal{};
 DrawTextFn    drawOriginal{};
 FinishFn      finishOriginal{};
-void (*releaseNearby)(void*){};
+// libminecraftpe.so's own operator delete, for memory the game allocated (as BedrockTools does).
+void (*gameDelete)(void*){};
 
 template <class T>
 T function(Id id) {
@@ -182,7 +156,10 @@ std::atomic_uint         inFlight{};
 std::mutex               stateLock;
 Settings                 settings;
 Camera                   camera;
-void*                    localPlayer{};
+// The player object itself is only touched on the tick thread. The render pass reads the
+// rotation component captured by the last tick, and only while that tick is recent.
+void const*              playerRotation{};
+Clock::time_point        playerTicked{};
 std::shared_ptr<Snapshot const> snapshot;
 std::uint64_t            drawnFrame = 0;
 thread_local void*       fontContext{};
@@ -195,106 +172,17 @@ struct Guard {
 };
 
 // ---------------------------------------------------------------------------------------------
-// Entity components.
-void const* component(void const* context, std::uint32_t id, std::size_t stride) {
-    using namespace offsets;
-    auto const* registry = field<void const*>(context, ContextRegistry);
-    if (!plausible(registry)) return nullptr;
-    auto const* buckets    = field<std::size_t const*>(registry, RegistryBuckets);
-    auto const* bucketsEnd = field<std::size_t const*>(registry, RegistryBucketsEnd);
-    auto const* nodes      = field<std::byte const*>(registry, RegistryNodes);
-    auto const* nodesEnd   = field<std::byte const*>(registry, RegistryNodesEnd);
-    if (!buckets || bucketsEnd <= buckets || !nodes || nodesEnd <= nodes) return nullptr;
-    auto const bucketCount = static_cast<std::size_t>(bucketsEnd - buckets);
-    auto const nodeCount   = static_cast<std::size_t>(nodesEnd - nodes) / 0x20;
-    if (bucketCount & (bucketCount - 1)) return nullptr;
-    void const* storage = nullptr;
-    auto        index   = buckets[(bucketCount - 1) & id];
-    for (auto remaining = nodeCount; remaining && index < nodeCount; --remaining) {
-        auto const* node = nodes + index * 0x20;
-        if (field<std::uint32_t>(node, 0x8) == id) {
-            storage = field<void const*>(node, 0x10);
-            break;
-        }
-        index = field<std::size_t>(node, 0x0);
-    }
-    if (!plausible(storage)) return nullptr;
-
-    auto const entity      = field<std::uint32_t>(context, ContextEntity);
-    auto const entityIndex = entity & IndexMask;
-    auto const page = [&](std::size_t begin, std::size_t end, std::size_t at) -> std::byte const* {
-        auto const* first = field<std::byte const* const*>(storage, begin);
-        auto const* last  = field<std::byte const* const*>(storage, end);
-        return first && last > first && at < static_cast<std::size_t>(last - first) ? first[at] : nullptr;
-    };
-    auto const* sparse = page(StorageSparse, StorageSparseEnd, entityIndex / SparsePage);
-    if (!sparse) return nullptr;
-    auto const packed = field<std::uint32_t>(sparse, (entityIndex % SparsePage) * sizeof(std::uint32_t));
-    if ((packed ^ (entity & GenerationMask)) >= IndexMask) return nullptr;
-    auto const packedIndex = packed & IndexMask;
-    auto const* payload = page(StoragePayload, StoragePayloadEnd, packedIndex / PackedPage);
-    return payload ? payload + (packedIndex % PackedPage) * stride : nullptr;
-}
-
-struct Health {
-    float current, max;
-};
-
-enum class MapCheck { Missing, Bad, NoHealth, Found };
-
-MapCheck readMap(void const* map, Health& out, std::size_t& keyCount) {
-    using namespace offsets;
-    if (!plausible(map)) return MapCheck::Missing;
-    auto const* keys      = field<std::uint32_t const*>(map, MapKeys);
-    auto const* keysEnd   = field<std::uint32_t const*>(map, MapKeysEnd);
-    auto const* values    = field<std::byte const*>(map, MapValues);
-    auto const* valuesEnd = field<std::byte const*>(map, MapValuesEnd);
-    if (!plausible(keys) || keysEnd <= keys || !plausible(values) || valuesEnd <= values) return MapCheck::Bad;
-    auto const count = static_cast<std::size_t>(keysEnd - keys);
-    keyCount = count;
-    if (count > 64 || static_cast<std::size_t>(valuesEnd - values) != count * AttributeInstanceSize)
-        return MapCheck::Bad;
-    for (std::size_t i = 0; i < count; ++i) {
-        auto const* instance  = values + i * AttributeInstanceSize;
-        auto const* attribute = field<std::byte const*>(instance, InstanceAttribute);
-        if (!plausible(attribute) || field<std::uint32_t>(attribute, AttributeIdValue) != keys[i]) return MapCheck::Bad;
-        if (field<std::uint64_t>(attribute, AttributeNameHash) != kHealthName) continue;
-        out = {field<float>(instance, InstanceCurrent), field<float>(instance, InstanceMax)};
-        return MapCheck::Found;
-    }
-    return MapCheck::NoHealth;
-}
-
-// sizeof(AttributesComponent) on arm64. The LeviLamina header gives 80 bytes for Windows,
-// where BaseAttributeMap ends with an 8-byte member function pointer; the Itanium ABI makes
-// that pointer 16 bytes, so 88 is expected here. Both are tried and the first one whose
-// attribute map passes the checks above is kept.
-constexpr std::size_t kStrideCandidates[]{0x58, 0x50};
+// Entity components (parsing in HealthReader.hpp).
 std::atomic<std::size_t> componentStride{0};
 
-std::optional<Health> readHealth(void* actor) {
+std::optional<Health> actorHealth(void* actor) {
     auto const* context = static_cast<std::byte const*>(actor) + offsets::ActorEntityContext;
-    auto const  known   = componentStride.load();
-    std::size_t keyCount = 0;
-    // The first slot of a page is at the same address for every stride, so it cannot tell them apart.
-    bool const decisive = !known && component(context, kAttributesComponent, kStrideCandidates[0]) !=
-                                        component(context, kAttributesComponent, kStrideCandidates[1]);
-    for (auto const stride : kStrideCandidates) {
-        if (known && stride != known) continue;
-        Health      health{};
-        auto const  result = readMap(component(context, kAttributesComponent, stride), health, keyCount);
-        if (result == MapCheck::Missing) return std::nullopt;
-        if (result == MapCheck::Bad) continue;
-        if (decisive && componentStride.exchange(stride) == 0)
-            NEAT_LOG(ANDROID_LOG_INFO, "AttributesComponent stride 0x%zx", stride);
-        if (result != MapCheck::Found || !std::isfinite(health.current) || !std::isfinite(health.max) ||
-            health.max <= 0 || health.max > 1e6f)
-            return std::nullopt;
-        return health;
-    }
-    if (!layoutWarned.exchange(true))
-        NEAT_LOG(ANDROID_LOG_WARN, "Attribute layout check failed (%zu keys); health bars are hidden", keyCount);
-    return std::nullopt;
+    auto const  read    = readHealth(context, componentStride);
+    if (read.learned) NEAT_LOG(ANDROID_LOG_INFO, "AttributesComponent stride 0x%zx", read.learned);
+    if (read.status == HealthStatus::LayoutMismatch && !layoutWarned.exchange(true))
+        NEAT_LOG(ANDROID_LOG_WARN, "Attribute layout check failed (%zu keys); health bars are hidden", read.keyCount);
+    if (read.status != HealthStatus::Ok) return std::nullopt;
+    return read.health;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -318,17 +206,26 @@ bool blocked(void* blockSource, Vec3 from, Vec3 to) {
     return false;
 }
 
+// Actor::getNameTag builds its result with the game's allocator, while this library carries
+// its own libc++ (linked statically). The game constructs the string straight into `storage`;
+// it is copied, and a heap buffer goes back to the game's operator delete rather than being
+// freed by this library's libc++, the same way the nearby-actor list is released.
+std::string nameTag(void* actor) {
+    static auto const getNameTag = function<GetNameTagFn>(Id::ActorGetNameTag);
+    alignas(std::string) std::byte storage[sizeof(std::string)];
+    auto* const       raw = ::new (static_cast<void*>(storage)) std::string(getNameTag(actor));
+    std::string       copy(raw->data(), raw->size());
+    if (usesHeapBuffer(*raw)) gameDelete(raw->data());
+    // raw is not destroyed: its buffer, if any, has just been released.
+    return copy;
+}
+
 std::string displayName(void* actor, bool player) {
-    std::string name;
-    if (player) {
-        name = *reinterpret_cast<std::string const*>(static_cast<std::byte const*>(actor) + offsets::PlayerName);
-    } else {
-        static auto const getNameTag = function<GetNameTagFn>(Id::ActorGetNameTag);
-        name = getNameTag(actor);
-    }
-    std::replace(name.begin(), name.end(), '\n', ' ');
-    std::replace(name.begin(), name.end(), '\r', ' ');
-    if (name.size() > 64) name.resize(64);
+    // The player name is only copied; the game keeps ownership of the original.
+    std::string name = player ? *reinterpret_cast<std::string const*>(static_cast<std::byte const*>(actor) +
+                                                                      offsets::PlayerName)
+                              : nameTag(actor);
+    sanitizeLabel(name, kMaxNameBytes);
     return name;
 }
 
@@ -343,15 +240,17 @@ void collect(void* player) {
     static auto const isPlayer    = function<ActorTestFn>(Id::ActorIsPlayer);
     static auto const isInvisible = function<ActorTestFn>(Id::ActorIsInvisible);
 
-    Camera   view;
-    Settings config;
+    auto const  now      = Clock::now();
+    auto const* rotation = field<void const*>(player, ActorRotation);
+    Camera      view;
+    Settings    config;
     {
         std::lock_guard lock(stateLock);
-        localPlayer = player;
-        view        = camera;
-        config      = settings;
+        playerRotation = plausible(rotation) ? rotation : nullptr;
+        playerTicked   = now;
+        view           = camera;
+        config         = settings;
     }
-    auto const now = Clock::now();
     void* dimension = field<void*>(player, ActorDimension);
     if (!plausible(dimension) || view.captured == Clock::time_point{} || now - view.captured > kSnapshotLifetime) {
         std::lock_guard lock(stateLock);
@@ -364,7 +263,7 @@ void collect(void* player) {
     struct Release {
         NearbyVector& vector;
         ~Release() {
-            if (vector.begin) releaseNearby(vector.begin);
+            if (vector.begin) gameDelete(vector.begin);
         }
     } release{result};
     if (!result.begin || result.end < result.begin) {
@@ -393,7 +292,7 @@ void collect(void* player) {
         Vec3 const offset = anchor - view.position;
         if (!(dot(offset, offset) <= limitSquared)) continue;
 
-        auto health = readHealth(actor);
+        auto health = actorHealth(actor);
         if (!health && !playerActor) continue;
         ++checks;
         auto const sample = [&](float height) {
@@ -441,14 +340,18 @@ void renderLevel(void* renderer, void* context, void* view) {
     if (!plausible(levelRendererPlayer)) return;
     Vec3 const position = field<Vec3>(levelRendererPlayer, offsets::CameraPosition);
     if (!finite(position)) return;
+    auto const      now = Clock::now();
     std::lock_guard lock(stateLock);
-    if (!plausible(localPlayer)) return;
-    auto const* rotation = field<std::byte const*>(localPlayer, offsets::ActorRotation);
-    if (!plausible(rotation)) return;
+    // No recent tick (the world was left, or a new one has not ticked yet): the player and its
+    // components may be gone, so the captured pointer is dropped instead of read.
+    if (!playerRotation || now - playerTicked > kSnapshotLifetime) {
+        playerRotation = nullptr;
+        return;
+    }
     camera.position = position;
-    camera.pitch    = field<float>(rotation, 0);
-    camera.yaw      = field<float>(rotation, 4);
-    camera.captured = Clock::now();
+    camera.pitch    = field<float>(playerRotation, 0);
+    camera.yaw      = field<float>(playerRotation, 4);
+    camera.captured = now;
     ++camera.frame;
 }
 
@@ -595,9 +498,10 @@ bool stop() {
     while (inFlight.load()) std::this_thread::yield();
     std::lock_guard lock(stateLock);
     snapshot.reset();
-    camera      = {};
-    localPlayer = nullptr;
-    drawnFrame  = 0;
+    camera         = {};
+    playerRotation = nullptr;
+    playerTicked   = {};
+    drawnFrame     = 0;
     return ok;
 }
 
@@ -668,11 +572,11 @@ public:
             return false;
         }
         if (void* library = dlopen("libminecraftpe.so", RTLD_NOW | RTLD_NOLOAD)) {
-            // Free the actor list with the game's allocator, as BedrockTools does.
-            releaseNearby = reinterpret_cast<void (*)(void*)>(dlsym(library, "_ZdlPv"));
+            // Free the actor list and name tags with the game's allocator, as BedrockTools does.
+            gameDelete = reinterpret_cast<void (*)(void*)>(dlsym(library, "_ZdlPv"));
             dlclose(library);
         }
-        if (!releaseNearby) {
+        if (!gameDelete) {
             NEAT_LOG(ANDROID_LOG_ERROR, "operator delete not found in libminecraftpe.so");
             return false;
         }
