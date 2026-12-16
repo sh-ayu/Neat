@@ -1,0 +1,35 @@
+{
+    __meta__ = {
+        version = "1.0"
+    },
+    ["android|arm64-v8a"] = {
+        ["cmake#f56260b5"] = {
+            repo = {
+                branch = "master",
+                commit = "287f3883bdd54c27ffafd44aba549dacd1dca795",
+                url = "https://gitlab.com/tboox/xmake-repo.git"
+            },
+            version = "4.5.1"
+        },
+        ["fmt#f56260b5"] = {
+            repo = {
+                branch = "master",
+                commit = "287f3883bdd54c27ffafd44aba549dacd1dca795",
+                url = "https://gitlab.com/tboox/xmake-repo.git"
+            },
+            version = "12.2.1"
+        },
+        ["ninja#f56260b5"] = {
+            repo = {
+                branch = "master",
+                commit = "287f3883bdd54c27ffafd44aba549dacd1dca795",
+                url = "https://gitlab.com/tboox/xmake-repo.git"
+            },
+            version = "v1.13.2"
+        },
+        ["preloader#f56260b5"] = {
+            branch = "@default",
+            version = "@default"
+        }
+    }
+}
