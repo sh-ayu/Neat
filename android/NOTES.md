@@ -139,3 +139,14 @@ The ARM64 package was rebuilt from this worktree and checked on the host. Device
 - Known limitation (low): `sanitizeLabel` replaces control characters and truncates on UTF-8
   boundaries, but leaves malformed UTF-8 bytes and `§` formatting codes as supplied by the server.
   `-fvisibility=hidden` was not added because `PLGetModRegistration` must stay visible to preloader.
+
+## 1.26.71.1 arm64 — render camera synchronization
+After renderLevel, copy the view and projection stack tops from the world camera
+(LevelRendererPlayer + 0x708, stacks +0 and +0x90). The local ARM64 build uses
+64 matrices per deque block, map begin/end at +8/+16, start/count at +32/+40.
+Check the camera access, projection lookup and stack-top instructions at module
+offsets 0xadb9fb0, 0x119a770c and 0x119a4c74 before first use. Failed reads,
+invalid transforms or a different build retain the tick interpolation path.
+The first accepted frame logs "World camera matrices accepted". Verify that
+message and rapid turns in a local world before releasing. No game pointers
+from the matrix stacks survive the render callback.

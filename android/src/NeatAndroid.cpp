@@ -2,6 +2,7 @@
 // ABI, offsets and the entity-registry lookup are adapted from QYCottage/BedrockTools
 // (MIT, Copyright (c) 2026 RadiantByte, commit 4e44324d). See THIRD_PARTY_NOTICES.md.
 // The attribute layout follows the LeviLamina 26.60 headers and is checked at run time.
+#include "CameraCapture.hpp"
 #include "HealthReader.hpp"
 #include "Projection.hpp"
 #include "Signatures.hpp"
@@ -149,9 +150,13 @@ struct Label {
 struct Snapshot {
     Clock::time_point  captured;
     std::vector<Label> labels;
+    // Tick interval this snapshot completes (seconds); render() divides by it so anchor
+    // interpolation uses the same measured span as the camera rotation lerp.
+    float interval{0.05f};
 };
 
 struct Camera {
+    std::optional<RenderView> matrices;
     Vec3              position{};
     float             pitch = 0, yaw = 0, fov = 0;
     int               perspective = 0;
@@ -169,6 +174,10 @@ Camera                   camera;
 float                    playerPitch = 0, playerYaw = 0;
 bool                     hasRotation{};
 Clock::time_point        rotationTicked{};
+// Previous tick sample, kept so the render pass can interpolate the 20 Hz rotation up to frame
+// rate instead of stepping once per tick while the camera turns.
+float                    prevPlayerPitch = 0, prevPlayerYaw = 0;
+Clock::time_point        prevRotationTicked{};
 std::shared_ptr<Snapshot const> snapshot;
 std::uint64_t            drawnFrame = 0;
 thread_local void*       fontContext{};
@@ -292,6 +301,15 @@ void collect(void* player) {
     Settings config;
     {
         std::lock_guard lock(stateLock);
+        if (haveRotation && hasRotation) {
+            prevPlayerPitch    = playerPitch;
+            prevPlayerYaw      = playerYaw;
+            prevRotationTicked = rotationTicked;
+        } else {
+            prevPlayerPitch    = pitch;
+            prevPlayerYaw      = yaw;
+            prevRotationTicked = now;
+        }
         playerPitch    = pitch;
         playerYaw      = yaw;
         hasRotation    = haveRotation;
@@ -326,6 +344,10 @@ void collect(void* player) {
     auto const  entryCount = entryBytes / sizeof(NearbyEntry);
 
     auto next = std::make_shared<Snapshot>(Snapshot{now, {}});
+    if (prevRotationTicked < rotationTicked) {
+        float const span = std::chrono::duration<float>(rotationTicked - prevRotationTicked).count();
+        if (span >= 0.01f && span <= 0.25f) next->interval = span;
+    }
     float const limitSquared = config.maxDistance * config.maxDistance;
     // Count every entry examined, not just the ones that got as far as health/occlusion, so the
     // bound also limits work on a dense actor list.
@@ -402,6 +424,11 @@ void renderLevel(void* renderer, void* context, void* view) {
     if (!plausible(levelRendererPlayer)) return;
     Vec3 const position = field<Vec3>(levelRendererPlayer, offsets::CameraPosition);
     if (!finite(position)) return;
+    static bool const compatible = cameraLayoutMatches(resolve(Id::RenderLevel));
+    auto matrices = compatible ? captureView(reinterpret_cast<uintptr_t>(levelRendererPlayer)) : std::nullopt;
+    static std::atomic_bool reported{};
+    if (matrices && !reported.exchange(true))
+        NEAT_LOG(ANDROID_LOG_INFO, "World camera matrices accepted");
 
     auto const      now = Clock::now();
     std::lock_guard lock(stateLock);
@@ -412,8 +439,30 @@ void renderLevel(void* renderer, void* context, void* view) {
         return;
     }
     camera.position = position;
-    camera.pitch    = playerPitch;
-    camera.yaw      = playerYaw;
+    camera.matrices = matrices;
+    if (matrices) {
+        camera.captured = now;
+        ++camera.frame;
+        return;
+    }
+    // Rotation is copied on the tick thread (20 Hz); camera position updates per frame. Replay the
+    // previous tick interval like the engine does with mRotPrev->mRot: render prev->current over
+    // the interval after the current sample, so a turning camera moves continuously (lagging the
+    // newest sample by at most one tick) instead of stepping at each tick.
+    float pitchNow = playerPitch, yawNow = playerYaw;
+    if (prevRotationTicked < rotationTicked) {
+        float const span = std::chrono::duration<float>(rotationTicked - prevRotationTicked).count();
+        if (span > 0) {
+            float const s = std::clamp(std::chrono::duration<float>(now - rotationTicked).count() / span, 0.0f, 1.0f);
+            pitchNow = prevPlayerPitch + (playerPitch - prevPlayerPitch) * s;
+            float yawDelta = playerYaw - prevPlayerYaw;
+            while (yawDelta > 180.0f) yawDelta -= 360.0f;
+            while (yawDelta < -180.0f) yawDelta += 360.0f;
+            yawNow = prevPlayerYaw + yawDelta * s;
+        }
+    }
+    camera.pitch    = pitchNow;
+    camera.yaw      = yawNow;
     camera.captured = now;
     ++camera.frame;
 }
@@ -474,7 +523,7 @@ void render(void* ctx, void* font) {
         labels = snapshot;
     }
     auto const now = Clock::now();
-    if (!labels || labels->labels.empty() || view.fov <= 0 || now - view.captured > kSnapshotLifetime ||
+    if (!labels || labels->labels.empty() || (!view.matrices && view.fov <= 0) || now - view.captured > kSnapshotLifetime ||
         now - labels->captured > kSnapshotLifetime)
         return;
     auto const clip = clipping(ctx);
@@ -486,11 +535,12 @@ void render(void* ctx, void* font) {
         drawnFrame = view.frame;
     }
     // Perspective 2 is the front-facing third-person view (unverified on 1.26.71.1).
-    auto const basis = basisFromRotation(view.pitch, view.yaw, view.perspective == 2);
-    if (!basis) return;
+    auto const basis = view.matrices ? std::nullopt : basisFromRotation(view.pitch, view.yaw, view.perspective == 2);
+    if (!view.matrices && !basis) return;
 
     float const width = clip.right, height = clip.bottom;
-    float const alpha = std::clamp(std::chrono::duration<float>(now - labels->captured).count() / 0.05f, 0.0f, 1.0f);
+    float const interval = labels->interval >= 0.01f && labels->interval <= 0.25f ? labels->interval : 0.05f;
+    float const alpha = std::clamp(std::chrono::duration<float>(now - labels->captured).count() / interval, 0.0f, 1.0f);
     struct Projected {
         Label const* label;
         ScreenPoint  point;
@@ -499,14 +549,18 @@ void render(void* ctx, void* font) {
     projected.reserve(labels->labels.size());
     for (auto const& label : labels->labels) {
         Vec3 const anchor = label.previousAnchor + (label.anchor - label.previousAnchor) * alpha;
-        if (auto point = project(anchor - view.position, *basis, view.fov, width, height))
+        auto const point = view.matrices ? view.matrices->screen(anchor - view.position, width, height)
+                                         : project(anchor - view.position, *basis, view.fov, width, height);
+        if (point)
             projected.push_back({&label, *point});
     }
     // Far labels first so near ones end up on top.
     std::sort(projected.begin(), projected.end(),
               [](auto const& a, auto const& b) { return a.point.depth > b.point.depth; });
     for (auto const& [label, point] : projected) {
-        float const scale     = labelScale(height, view.fov, point.depth);
+        float const scale = view.matrices
+            ? std::clamp(height * view.matrices->projection[5] * 0.021f / point.depth, 0.62f, 0.94f)
+            : labelScale(height, view.fov, point.depth);
         int const   measured  = lineLength(ctx, font, label->text, scale, false);
         float const textWidth = measured > 0 ? static_cast<float>(measured) : 0.0f;
         float const halfWidth = std::max(25 * scale, textWidth * 0.5f + 3);
@@ -576,6 +630,9 @@ void resetState() {
     playerYaw      = 0;
     hasRotation    = false;
     rotationTicked = {};
+    prevPlayerPitch    = 0;
+    prevPlayerYaw      = 0;
+    prevRotationTicked = {};
     drawnFrame     = 0;
 }
 

@@ -1,5 +1,5 @@
 // Host test for the pure camera math: g++ -std=c++20 -I src tests/ProjectionTest.cpp && ./a.out
-#include "Projection.hpp"
+#include "RenderView.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -42,6 +42,27 @@ int main() {
     auto full = healthColor(1), empty = healthColor(0);
     check(full.g > full.r && empty.r > empty.g, "green at full health, red when empty");
 
+    RenderView frame{};
+    frame.projection[0] = 0.803333f;
+    frame.projection[5] = 1.428148f;
+    frame.projection[11] = -1;
+    check(!frame.valid(), "reject empty view");
+    for (int i = -180; i <= 180; i += 3) {
+        auto const c = *basisFromRotation(15, float(i), false);
+        auto [f,r,u] = c;
+        frame.view = {r.x,u.x,-f.x,0, r.y,u.y,-f.y,0, r.z,u.z,-f.z,0, 0,0,0,1};
+        check(frame.valid(), "frame accepted");
+        auto center = frame.screen(f*10, 1920, 1080);
+        check(center && near(center->x,960) && near(center->y,540), "fast turn follows frame");
+        check(!frame.screen(f*(-10),1920,1080), "behind camera");
+        auto side = frame.screen(f*10+r+u,1920,1080);
+        check(side && near(side->x,1037.12f,0.01f) && near(side->y,462.88f,0.01f), "offset projection");
+    }
+    frame.projection[11] = 0;
+    check(!frame.valid(), "reject UI projection");
+    frame.projection[11] = -1;
+    frame.view[0] = NAN;
+    check(!frame.valid(), "reject non-finite view");
     if (failures) return EXIT_FAILURE;
     std::printf("ProjectionTest: all checks passed\n");
 }
