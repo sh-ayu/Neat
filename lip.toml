@@ -1,10 +1,10 @@
 format = 4
 id = "github.com/sh-ayu/Neat"
-version = "0.1.4"
+version = "0.1.5-android.1"
 
 [info]
 name = "Neat"
-description = "Overhead health bars for mobs and optional player health bars in Minecraft Bedrock with LeviLamina."
+description = "Overhead health bars for mobs and optional player health bars in Minecraft Bedrock for Windows and Android."
 tags = ["visual", "utility"]
 logo = "https://raw.githubusercontent.com/sh-ayu/Neat/main/assets/icon.png"
 
@@ -18,5 +18,17 @@ preserve = ["mods/Neat/config/"]
 
 [[variants."".assets]]
 type = "zip"
-urls = ["https://{{id}}/releases/download/v{{version}}/Neat-client-windows-x64.zip"]
+urls = ["https://{{id}}/releases/download/v0.1.4/Neat-client-windows-x64.zip"]
 place = [{ src = "Neat/", dest = "mods/Neat/" }]
+
+[[variants.""]]
+side = "client"
+platform = "android-arm64"
+preserve = ["mods/Neat/config/"]
+
+[variants."".deps]
+"github.com/LiteLDev/minecraft" = "1.26.71"
+
+[[variants."".assets]]
+type = "mcmod"
+urls = ["https://{{id}}/releases/download/v{{version}}/Neat-client-android-arm64.mcmod"]

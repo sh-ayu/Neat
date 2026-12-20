@@ -4,15 +4,31 @@
 
 ![Neat health bars above a zombie and a donkey](assets/icon.png)
 
+## Android preview
+
+Requires **LeviLauncher, ARM64 and Minecraft Bedrock 1.26.71.1**. Bars show current and maximum HP above nearby mobs and follow the render camera during quick turns. Mob type names and armor values are Windows-only.
+
+1. Download `Neat-client-android-arm64.mcmod` from the Android prerelease on [Releases](https://github.com/sh-ayu/Neat/releases) and import it into LeviLauncher.
+2. Start the game once, then close it. Bars are off by default.
+3. In Neat’s configuration folder, replace the contents of `enable-1.26.71.1.txt` with `on` and restart the game.
+
+In the same folder, `config.json` controls `maxDistance` (4–48 blocks, default 24) and `showPlayers` (default `false`). Restart after editing.
+
+**Recovery** — Close the game and change the flag back to `off`. If startup fails, disable Neat in LeviLauncher.
+
+[Android notices](android/THIRD_PARTY_NOTICES.md) · [Build instructions](android/NOTES.md)
+
+## Windows edition
+
 Neat adds overhead health bars to Minecraft Bedrock. Each label shows the mob's name, current and maximum HP, and armor value when it has armor. The bar changes from green through yellow to red as health drops.
 
-## Compatibility and installation
+### Compatibility and installation
 
 This release targets Minecraft Bedrock for Windows x64 **1.26.60.5** with **LeviLamina Client 26.60.9**.
 
-In LeviLauncher, use [Install Neat](levilauncher://install/github.com/sh-ayu/Neat?version=0.1.3). For a manual install, download `Neat-client-windows-x64.zip` from [Releases](https://github.com/sh-ayu/Neat/releases), extract the `Neat` folder into your instance's `mods` folder, and start the game.
+In LeviLauncher, use [Install Neat](levilauncher://install/github.com/sh-ayu/Neat?version=0.1.4). For a manual install, download `Neat-client-windows-x64.zip` from [Releases](https://github.com/sh-ayu/Neat/releases), extract the `Neat` folder into your instance's `mods` folder, and start the game.
 
-## Behavior and settings
+### Behavior and settings
 
 Neat shows up to 24 nearby labels. Blocks that obscure a mob, invisibility, and a hidden HUD suppress the label. Armor stands, NPCs, and common lobby display entities are filtered out.
 
@@ -27,7 +43,7 @@ Neat creates `mods/Neat/config/config.json` when first enabled. Restart the game
 
 Vanilla mob names follow the game language, including English and Japanese. Custom names and player names use the text supplied by the game or server. Player HP depends on client-side data. When a valid HP value is unavailable, Neat shows `HP ?` with an empty track.
 
-## Build
+### Build
 
 Use xmake 3.x and clang-cl from a Windows x64 development environment.
 
@@ -43,6 +59,6 @@ xmake f -m release -y --ll_src="C:/path/to/LeviLamina" --ll_libdir="C:/path/to/s
 xmake build -y
 ```
 
-## Credits and license
+### Credits and license
 
 Inspired by [Neat for Java Edition](https://github.com/VazkiiMods/Neat) by Vazkii, Violet Moon, and contributors. This Windows client implementation is available under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for linked components.

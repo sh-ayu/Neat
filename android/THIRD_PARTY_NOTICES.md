@@ -40,6 +40,11 @@ The mod is loaded through preloader-android (https://github.com/LiteLDev/preload
 whose headers are used at build time. No licence file was found in that repository when this
 build was prepared (commit cc08b40a).
 
+## Android NDK
+
+The ARM64 build links the C++ runtime statically. See NOTICE.toolchain in the package
+for the NDK toolchain notices. The package does not include libpreloader.so.
+
 ## {fmt}
 
 Linked through preloader-android's logger.

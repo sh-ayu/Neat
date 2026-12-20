@@ -1,14 +1,6 @@
-# Neat for Android (LeviLauncher, Minecraft Bedrock 1.26.70, arm64-v8a)
+# Neat for Android (LeviLauncher, Minecraft Bedrock 1.26.71.1, arm64-v8a)
 
 Run the build from the repository’s `android/` directory on `android-port`. Packaging reads `../assets/icon.png` and `../LICENSE` from the same checkout.
-
-## Overlap check (2026-12-15)
-
-- BedrockTools (QYCottage, MIT): Third Person Nametag, Hitbox, TNT Timer; no mob health bar.
-- "Entity Tag" on CurseForge is a behaviour/resource add-on that shows name and health when
-  aiming; not a native LeviLauncher mod. Not confirmed to be the "EntityTag" the task meant.
-- The LeviMC catalog index was not checked from this session.
-- No Android native mob health bar mod was found, so the port went ahead.
 
 ## How it works
 
@@ -39,8 +31,8 @@ Run the build from the repository’s `android/` directory on `android-port`. Pa
   block (capped at 128 steps) through `BlockSource::isSolidBlockingBlock`; the label is hidden
   when both are blocked (the Windows build uses the same two samples). At most 64 actor entries
   are examined per tick, and the actor list length is capped.
-- Camera: `LevelRenderer::renderLevel` gives the camera position, the local player's rotation
-  gives the direction, `getFov(float, bool enableVariableFOV)` gives the field of view (treated
+- Camera: `LevelRenderer::renderLevel` gives the camera position, the render camera supplies orientation
+  with tick rotation as a fallback, `getFov(float, bool enableVariableFOV)` gives the field of view (treated
   as vertical; `getLineLength` returns int) and `getPerspective` value 2 flips to the front view.
 - Drawing: in `MinecraftUIRenderContext` `Finish` of the first full-screen UI pass after each
   world frame, with the font captured from `drawText`. Same colours and scale rule as Windows.
@@ -53,13 +45,15 @@ Run the build from the repository’s `android/` directory on `android-port`. Pa
 
 ## Configuration
 
-`<mod config dir>/enable-1.26.70.txt` is created with `off`; write `on` to enable. The file name
+`<mod config dir>/enable-1.26.71.1.txt` is created with `off`; write `on` to enable. The file name
 carries the game version so a new version starts disabled, and the manifest only lists
-`1.26.70.x`. Every signature must resolve to exactly one address, or nothing is hooked.
+`1.26.71.1`. Every signature must resolve to exactly one address, or nothing is hooked.
 
 `<mod config dir>/config.json`: `maxDistance` (4 to 48, default 24), `showPlayers` (default false).
 
 ## Build
+
+Use Python 3.11+, xmake 3.1.2 and NDK r28c. Run the following in cmd.exe from android/.
 
 ```
 xmake f -P . -p android -a arm64-v8a -m release --ndk=%LOCALAPPDATA%\Android\Sdk\ndk\28.2.13676358 --ndk_sdkver=28 --ndk_stdcxx=c++_shared
@@ -76,7 +70,7 @@ xmake f -P . -p windows -a x64 -m release -o build/host -y
 xmake test -P .
 ```
 
-## Build record
+## Historical build record
 
 - 2026-12-15: `xmake f ... --confirm=no` then `xmake build -r -v` with NDK r28c (28.2.13676358),
   cached packages preloader @default and fmt 12.2.1. Build ok. `verify.py`: ARM64 shared object,
@@ -87,9 +81,9 @@ xmake test -P .
   so `std::string` values returned by the game (name tags) are freed by this library's copy of
   libc++. Both use malloc underneath, but check this on the device.
 
-## Not verified yet
+## Remaining checks
 
-- Nothing has run on a device. Signatures and offsets come from BedrockTools only.
+- The ARM64 build was tested on one device with 1.26.71.1. Other devices are unverified.
 - AttributesComponent size on arm64, the attribute layout, and `getPerspective` value 2.
 - Whether `getFov` returns the vertical field of view in all cases (BedrockTools assumes so).
 - Interaction with BedrockTools' freelook, which changes the camera without the player rotation.
@@ -98,9 +92,9 @@ xmake test -P .
 - Armour stands and NPCs may show bars, since the mob category is the only filter.
 - preloader-android licence.
 
-## Local verification (2026-12-16)
+## Local verification (2026-12-20)
 
-The ARM64 package was rebuilt from this worktree and checked on the host. Device testing and deployment require explicit user approval.
+The tester confirmed visible mob health bars and rapid-turn tracking on 1.26.71.1. The tested libNeat.so SHA-256 is 76700e3761a24af30463ee7513e0bb6b45757a595f9b8124d143a4decd7e7fa2. Fresh launcher import of the packaged preview remains untested.
 
 ## Crash hardening (2026-12-16, no device)
 
@@ -113,7 +107,7 @@ The ARM64 package was rebuilt from this worktree and checked on the host. Device
   name truncation could split a UTF-8 character.
 - Checks: `xmake test -P .` with MSVC 14.50 (/W4, no warnings): HealthReaderTest 42 checks and
   ProjectionTest passed. NDK r28c `xmake build -P . -r -v`: no warnings, `verify.py` passed.
-- Still open: nothing has run on a device yet. `pl::memory::hook` detours are left installed after
+- Lifecycle: `pl::memory::hook` detours are left installed after
   disable/unload on purpose (preloader's `unhook` rewrites the prologue without suspending threads,
   and LeviLauncher keeps loaded libraries mapped); callbacks pass through while `active` is false.
   Disabling from inside one of this mod's own hooks clears `active` and returns without waiting.
@@ -147,8 +141,7 @@ After renderLevel, copy the view and projection stack tops from the world camera
 Check the camera access, projection lookup and stack-top instructions at module
 offsets 0xadb9fb0, 0x119a770c and 0x119a4c74 before first use. Failed reads,
 invalid transforms or a different build retain the tick interpolation path.
-The first accepted frame logs "World camera matrices accepted". Verify that
-message and rapid turns in a local world before releasing. No game pointers
+The first use of each path logs `Camera source=matrices`, `inverse-view` or `tick`. No game pointers
 from the matrix stacks survive the render callback.
 
 If the live matrix stacks are unavailable after renderLevel, use the embedded

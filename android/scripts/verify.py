@@ -2,6 +2,8 @@
 import json
 import struct
 import sys
+import tomllib
+from pathlib import Path
 from zipfile import ZipFile
 
 ALLOWED = {"libc++_shared.so", "liblog.so", "libdl.so", "libc.so", "libm.so", "libpreloader.so"}
@@ -9,10 +11,16 @@ ALLOWED = {"libc++_shared.so", "liblog.so", "libdl.so", "libc.so", "libm.so", "l
 path = sys.argv[1]
 with ZipFile(path) as archive:
     names = set(archive.namelist())
+    assert len(names) == len(archive.namelist()) and archive.testzip() is None
+    lip = tomllib.loads((Path(__file__).resolve().parents[2] / "lip.toml").read_text(encoding="utf-8"))
     manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["version"] == lip["version"] and manifest["name"] == "Neat"
+    assert manifest["entry"] == "libNeat.so" and manifest["icon"] == "icon.png"
+    assert archive.read("icon.png").startswith(b"\x89PNG\r\n\x1a\n")
+    assert b"libc++" in archive.read("NOTICE.toolchain")
     assert manifest["type"] == "preload-native", manifest
     assert manifest["minecraft_versions"] == ["1.26.71.1"], manifest
-    assert {"manifest.json", manifest["entry"], manifest["icon"], "LICENSE", "THIRD_PARTY_NOTICES.md"} <= names, names
+    assert {"manifest.json", manifest["entry"], manifest["icon"], "LICENSE", "THIRD_PARTY_NOTICES.md", "NOTICE.toolchain"} == names, names
     elf = archive.read(manifest["entry"])
 
 assert elf[:6] == b"\x7fELF\x02\x01", "not ELF64 little-endian"

@@ -26,7 +26,7 @@ if is_plat("android") then
         add_cxxflags("-Wall", "-Wextra", "-fexceptions")
         add_shflags("-Wl,-z,max-page-size=16384", "-Wl,--no-undefined")
         after_build(function(target)
-            os.vrunv("python", {"scripts/package.py", target:targetfile()})
+            os.vrunv("python", {"scripts/package.py", target:targetfile(), get_config("ndk")})
             os.vrunv("python", {"scripts/verify.py", path.join(path.directory(target:targetfile()), "Neat.mcmod")})
         end)
 else
