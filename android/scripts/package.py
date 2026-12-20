@@ -11,7 +11,7 @@ version = tomllib.loads((root.parent / "lip.toml").read_text(encoding="utf-8"))[
 ndk_notice = (Path(sys.argv[2]) / "NOTICE.toolchain").read_bytes()
 icon = root.parent / "assets/icon.png"
 manifest = dict(type="preload-native", name="Neat", author="sh-ayu",
-                description="Overhead health bars for mobs. Enable via config/enable-1.26.71.1.txt",
+                description="Overhead health bars for mobs. Set config/enable-1.26.71.1.txt to off to disable.",
                 version=version, minecraft_versions=["1.26.71.1"], entry=lib.name,
                 icon="icon.png", overwrite_files=["icon.png"], overwrite_folders=[])
 

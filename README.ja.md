@@ -4,17 +4,15 @@
 
 ![ゾンビとロバの頭上に表示された体力バー](assets/icon.png)
 
-## Android 版（プレビュー）
+## Android 版
 
 **LeviLauncher、ARM64、Minecraft Bedrock 1.26.71.1 専用**です。モブの頭上に現在 HP と最大 HP を表示します。視点を素早く動かしたときも、描画カメラに合わせてバーが移動します。モブの種類名と防具値は Android 版では表示しません。
 
-1. [Releases](https://github.com/sh-ayu/Neat/releases) で Android 向けプレリリースを開き、`Neat-client-android-arm64.mcmod` を LeviLauncher にインポートします。
-2. 一度ゲームを起動して終了します。初期状態ではバーは非表示です。
-3. Neat の設定フォルダーに生成された `enable-1.26.71.1.txt` を開き、内容を `on` に変更してゲームを再起動します。
+[Neat-client-android-arm64.mcmod](https://github.com/sh-ayu/Neat/releases/download/v1.0.0/Neat-client-android-arm64.mcmod) を LeviLauncher にインポートし、ゲームを起動します。新規導入時はモブの体力バーが自動で表示されます。以前の設定は維持されます。プレビュー版でオフにしていた場合は、Neat の設定フォルダーにある `enable-1.26.71.1.txt` を `on` に変更して再起動してください。
 
 設定フォルダーの `config.json` では、表示距離 `maxDistance`（既定 24、範囲 4～48 ブロック）とプレイヤーの表示 `showPlayers`（既定 `false`）を変更できます。変更後は再起動してください。
 
-**無効化・復旧**　ゲームを終了し、上記ファイルの内容を `off` に戻してください。起動できない場合は LeviLauncher で Neat を無効にしてください。
+**無効化・復旧**　ゲームを終了し、`enable-1.26.71.1.txt` の内容を `off` に戻してください。起動できない場合は LeviLauncher で Neat を無効にしてください。
 
 [Android 版の依存ライブラリ](android/THIRD_PARTY_NOTICES.md) · [ビルド手順](android/NOTES.md)
 

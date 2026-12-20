@@ -1,9 +1,9 @@
 # Changelog
 
-## [0.1.5-android.1] - Unreleased
+## [1.0.0] - 2026-12-20
 
-- First Android ARM64 preview for Bedrock 1.26.71.1. Overhead health bars follow the render camera during rapid turns.
-- Android labels are disabled by default. See the Android setup instructions in the README.
+- First Android ARM64 release for Bedrock 1.26.71.1. Overhead health bars follow the render camera during rapid turns.
+- Mob health bars start enabled on new installs. Existing on/off settings are preserved.
 - Windows users continue to receive the existing v0.1.4 package.
 
 ## [0.1.4] - 2026-12-14

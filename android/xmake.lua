@@ -14,7 +14,6 @@ if is_plat("android") then
         end)
     package_end()
 
-    -- pl/Mod.hpp includes pl/Logger.hpp, which needs fmt.
     add_requires("preloader", "fmt")
     target("Neat")
         set_kind("shared")
@@ -22,6 +21,10 @@ if is_plat("android") then
         set_runtimes("c++_shared")
         add_files("src/*.cpp")
         add_packages("preloader", "fmt")
+        add_includedirs("build/sdk")
+        before_build(function(target)
+            os.vrunv("python", {"scripts/prepare_sdk.py", target:pkg("preloader"):installdir(), "build/sdk/NeatModApi.hpp"})
+        end)
         add_links("log", "dl")
         add_cxxflags("-Wall", "-Wextra", "-fexceptions")
         add_shflags("-Wl,-z,max-page-size=16384", "-Wl,--no-undefined")
@@ -31,7 +34,7 @@ if is_plat("android") then
         end)
 else
     -- Host tests of the pure parts (camera math, health parsing, label text). No game needed.
-    for _, name in ipairs({"ProjectionTest", "HealthReaderTest"}) do
+    for _, name in ipairs({"ProjectionTest", "HealthReaderTest", "EnableFlagTest"}) do
         target(name)
             set_kind("binary")
             set_default(true)

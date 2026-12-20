@@ -23,6 +23,8 @@ with ZipFile(path) as archive:
     assert {"manifest.json", manifest["entry"], manifest["icon"], "LICENSE", "THIRD_PARTY_NOTICES.md", "NOTICE.toolchain"} == names, names
     elf = archive.read(manifest["entry"])
 
+assert b"PLGetModRegistration\0" in elf
+assert b"preloaderLogger" not in elf and b"_ZN2pl3log" not in elf
 assert elf[:6] == b"\x7fELF\x02\x01", "not ELF64 little-endian"
 e_type, e_machine = struct.unpack_from("<HH", elf, 16)
 assert e_type == 3 and e_machine == 0xB7, (e_type, e_machine)

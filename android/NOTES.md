@@ -1,6 +1,6 @@
 # Neat for Android (LeviLauncher, Minecraft Bedrock 1.26.71.1, arm64-v8a)
 
-Run the build from the repository’s `android/` directory on `android-port`. Packaging reads `../assets/icon.png` and `../LICENSE` from the same checkout.
+Run the build from the repository’s `android/` directory at the release tag. Packaging reads `../assets/icon.png` and `../LICENSE` from the same checkout.
 
 ## How it works
 
@@ -45,8 +45,7 @@ Run the build from the repository’s `android/` directory on `android-port`. Pa
 
 ## Configuration
 
-`<mod config dir>/enable-1.26.71.1.txt` is created with `off`; write `on` to enable. The file name
-carries the game version so a new version starts disabled, and the manifest only lists
+`<mod config dir>/enable-1.26.71.1.txt` defaults to `on` for fresh 1.0.0 installs. Existing flags are preserved. Invalid or unreadable files disable the overlay. The manifest only lists
 `1.26.71.1`. Every signature must resolve to exactly one address, or nothing is hooked.
 
 `<mod config dir>/config.json`: `maxDistance` (4 to 48, default 24), `showPlayers` (default false).
@@ -90,11 +89,11 @@ xmake test -P .
 - No HUD screen detection: labels are drawn only after a new world frame, so screens that stop world
   rendering hide them, but menus drawn over a live world (chat, pause) may still show them.
 - Armour stands and NPCs may show bars, since the mob category is the only filter.
-- preloader-android licence.
+- No upstream preloader license was found. Use the launcher-provided runtime separately.
 
 ## Local verification (2026-12-20)
 
-The tester confirmed visible mob health bars and rapid-turn tracking on 1.26.71.1. The tested libNeat.so SHA-256 is 76700e3761a24af30463ee7513e0bb6b45757a595f9b8124d143a4decd7e7fa2. Fresh launcher import of the packaged preview remains untested.
+The tester confirmed visible mob health bars and rapid-turn tracking on 1.26.71.1. The tested libNeat.so SHA-256 is 76700e3761a24af30463ee7513e0bb6b45757a595f9b8124d143a4decd7e7fa2. This hash identifies the pre-release library, before the default-on change.
 
 ## Crash hardening (2026-12-16, no device)
 

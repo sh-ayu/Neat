@@ -1,6 +1,6 @@
 format = 4
 id = "github.com/sh-ayu/Neat"
-version = "0.1.5-android.1"
+version = "1.0.0"
 
 [info]
 name = "Neat"

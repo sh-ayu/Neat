@@ -37,7 +37,7 @@ No LeviLamina code is included; the offsets are checked against the running game
 ## preloader-android
 
 The mod is loaded through preloader-android (https://github.com/LiteLDev/preloader-android),
-whose headers are used at build time. No licence file was found in that repository when this
+whose API declarations are used at build time. Neat exports its own registration table. Neither the SDK headers nor the preloader binary are redistributed. No licence file was found in that repository when this
 build was prepared (commit cc08b40a).
 
 ## Android NDK
@@ -47,7 +47,7 @@ for the NDK toolchain notices. The package does not include libpreloader.so.
 
 ## {fmt}
 
-Linked through preloader-android's logger.
+Used by the preloader SDK headers at build time.
 
 Copyright (c) 2012 - present, Victor Zverovich and {fmt} contributors
 

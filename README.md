@@ -4,13 +4,11 @@
 
 ![Neat health bars above a zombie and a donkey](assets/icon.png)
 
-## Android preview
+## Android
 
 Requires **LeviLauncher, ARM64 and Minecraft Bedrock 1.26.71.1**. Bars show current and maximum HP above nearby mobs and follow the render camera during quick turns. Mob type names and armor values are Windows-only.
 
-1. Download `Neat-client-android-arm64.mcmod` from the Android prerelease on [Releases](https://github.com/sh-ayu/Neat/releases) and import it into LeviLauncher.
-2. Start the game once, then close it. Bars are off by default.
-3. In Neat’s configuration folder, replace the contents of `enable-1.26.71.1.txt` with `on` and restart the game.
+Import [Neat-client-android-arm64.mcmod](https://github.com/sh-ayu/Neat/releases/download/v1.0.0/Neat-client-android-arm64.mcmod) into LeviLauncher and start the game. Mob bars are enabled on first install. Upgrades preserve your settings. If the preview was disabled, set `enable-1.26.71.1.txt` in Neat’s configuration folder to `on` and restart.
 
 In the same folder, `config.json` controls `maxDistance` (4–48 blocks, default 24) and `showPlayers` (default `false`). Restart after editing.
 

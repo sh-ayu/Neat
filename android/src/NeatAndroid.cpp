@@ -3,6 +3,7 @@
 // (MIT, Copyright (c) 2026 RadiantByte, commit 4e44324d). See THIRD_PARTY_NOTICES.md.
 // The attribute layout follows the LeviLamina 26.60 headers and is checked at run time.
 #include "CameraCapture.hpp"
+#include "EnableFlag.hpp"
 #include "HealthReader.hpp"
 #include "Projection.hpp"
 #include "Signatures.hpp"
@@ -10,7 +11,7 @@
 
 #include <android/log.h>
 #include <dlfcn.h>
-#include <pl/Mod.hpp>
+#include <NeatModApi.hpp>
 #include <pl/memory/Hook.hpp>
 
 #include <algorithm>
@@ -715,15 +716,9 @@ public:
     bool load(pl::mod::ModContext&) { return true; }
     bool enable(pl::mod::ModContext& context) {
         if (active) return true;
-        auto const      directory = context.configDir();
-        std::error_code error;
-        std::filesystem::create_directories(directory, error);
-        // The switch is tied to the game version: a new version starts disabled.
+        auto const directory = context.modRootPath() / "config";
         auto const flag = directory / "enable-1.26.71.1.txt";
-        if (!std::filesystem::exists(flag, error)) std::ofstream(flag) << "off\n";
-        std::string value;
-        std::ifstream(flag) >> value;
-        if (value != "on") {
+        if (!enabledForVersion(flag)) {
             NEAT_LOG(ANDROID_LOG_INFO, "Disabled: %s", flag.c_str());
             return true;
         }
@@ -774,5 +769,16 @@ public:
 
 } // namespace neat::android
 
-using NeatMod = neat::android::Mod;
-PL_REGISTER_MOD(NeatMod, NeatMod::instance())
+// Export the loader's registration ABI directly. Keep lifecycle callbacks in Neat.
+extern "C" PL_EXPORT pl::mod::ModRegistration* PLGetModRegistration() {
+    using Mod = neat::android::Mod;
+    using Context = pl::mod::ModContext;
+    static pl::mod::ModRegistration registration{
+        &Mod::instance(),
+        [](void* self, Context& ctx) { return static_cast<Mod*>(self)->load(ctx); },
+        [](void* self, Context& ctx) { return static_cast<Mod*>(self)->enable(ctx); },
+        [](void* self, Context& ctx) { return static_cast<Mod*>(self)->disable(ctx); },
+        [](void* self, Context& ctx) { return static_cast<Mod*>(self)->unload(ctx); },
+    };
+    return &registration;
+}
