@@ -33,6 +33,7 @@ inline constexpr std::size_t SignatureCount = static_cast<std::size_t>(Signature
 
 // Scans the executable segments of `libraryName`. Returns true when every signature resolved
 // to exactly one address.
+bool verifiedWorldCamera() noexcept;
 bool resolveAll(std::string_view libraryName = "libminecraftpe.so");
 
 // 0 when the signature was not found or matched more than once.

@@ -150,3 +150,9 @@ invalid transforms or a different build retain the tick interpolation path.
 The first accepted frame logs "World camera matrices accepted". Verify that
 message and rapid turns in a local world before releasing. No game pointers
 from the matrix stacks survive the render callback.
+
+If the live matrix stacks are unavailable after renderLevel, use the embedded
+inverse view at world camera +0xd8 (ARM64 1.26.71.1). Verify the camera and
+matrix-store instructions at 0xadb9fb0, 0x119a75dc, 0x119a75f8 and 0x119a75fc
+during signature resolution. Validate the three axes before using them with
+the frame FOV. Log each camera source once. Invalid data retains tick interpolation.

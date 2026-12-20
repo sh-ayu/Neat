@@ -51,6 +51,12 @@ int main() {
         auto const c = *basisFromRotation(15, float(i), false);
         auto [f,r,u] = c;
         frame.view = {r.x,u.x,-f.x,0, r.y,u.y,-f.y,0, r.z,u.z,-f.z,0, 0,0,0,1};
+        Matrix inverse{r.x,r.y,r.z,0, u.x,u.y,u.z,0, -f.x,-f.y,-f.z,0, 0,0,0,1};
+        auto live = inverseBasis(inverse);
+        auto fast = live ? project(f*10, *live, 70, 1920, 1080) : std::nullopt;
+        check(fast && near(fast->x,960) && near(fast->y,540), "inverse view follows rapid turns");
+        inverse[3] = 1;
+        check(!inverseBasis(inverse), "invalid inverse discarded");
         check(frame.valid(), "frame accepted");
         auto center = frame.screen(f*10, 1920, 1080);
         check(center && near(center->x,960) && near(center->y,540), "fast turn follows frame");

@@ -228,11 +228,26 @@ struct Scan {
 
 } // namespace
 
+static bool cameraVerified = false;
+bool verifiedWorldCamera() noexcept { return cameraVerified; }
+
 bool resolveAll(std::string_view libraryName) {
     Scan scan(libraryName);
     dl_iterate_phdr(Scan::module, &scan);
     if (!std::all_of(scan.found.begin(), scan.found.end(), [](std::uintptr_t address) { return address != 0; }))
         scan.scanMissingFromFile();
+    // Check the actual executable mapping once, before installing hooks.
+    cameraVerified = false;
+    for (auto const& seg : scan.segments) {
+        if (seg.fileOffset != 0 || seg.size < 0x119a761c) continue;
+        auto word = [&](std::size_t offset) {
+            std::uint32_t v;
+            std::memcpy(&v, reinterpret_cast<void const*>(seg.start + offset), sizeof(v));
+            return v;
+        };
+        cameraVerified = word(0xadb9fb0) == 0x911c2280 && word(0x119a75dc) == 0x3c8d8260 &&
+                         word(0x119a75f8) == 0x3c8e8261 && word(0x119a75fc) == 0xfd009a66;
+    }
     addresses = scan.found;
     return std::all_of(addresses.begin(), addresses.end(), [](std::uintptr_t address) { return address != 0; });
 }

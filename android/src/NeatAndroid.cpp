@@ -157,6 +157,7 @@ struct Snapshot {
 
 struct Camera {
     std::optional<RenderView> matrices;
+    std::optional<CameraBasis> renderBasis;
     Vec3              position{};
     float             pitch = 0, yaw = 0, fov = 0;
     int               perspective = 0;
@@ -426,9 +427,9 @@ void renderLevel(void* renderer, void* context, void* view) {
     if (!finite(position)) return;
     static bool const compatible = cameraLayoutMatches(resolve(Id::RenderLevel));
     auto matrices = compatible ? captureView(reinterpret_cast<uintptr_t>(levelRendererPlayer)) : std::nullopt;
-    static std::atomic_bool reported{};
-    if (matrices && !reported.exchange(true))
-        NEAT_LOG(ANDROID_LOG_INFO, "World camera matrices accepted");
+    // World camera is embedded, so this path needs no external stack pointers or syscalls.
+    auto const live = !matrices && verifiedWorldCamera()
+        ? inverseBasis(field<Matrix>(levelRendererPlayer, 0x708 + 0xd8)) : std::nullopt;
 
     auto const      now = Clock::now();
     std::lock_guard lock(stateLock);
@@ -440,7 +441,16 @@ void renderLevel(void* renderer, void* context, void* view) {
     }
     camera.position = position;
     camera.matrices = matrices;
-    if (matrices) {
+    camera.renderBasis = live;
+    static unsigned reportedModes = 0; // protected by stateLock
+    unsigned const mode = matrices ? 1u : live ? 2u : 4u;
+    if (!(reportedModes & mode)) {
+        reportedModes |= mode;
+        NEAT_LOG(ANDROID_LOG_INFO, "Camera source=%s, layout=%d, stack=%d",
+                 matrices ? "matrices" : live ? "inverse-view" : "tick",
+                 int(verifiedWorldCamera()), int(compatible));
+    }
+    if (matrices || live) {
         camera.captured = now;
         ++camera.frame;
         return;
@@ -535,7 +545,9 @@ void render(void* ctx, void* font) {
         drawnFrame = view.frame;
     }
     // Perspective 2 is the front-facing third-person view (unverified on 1.26.71.1).
-    auto const basis = view.matrices ? std::nullopt : basisFromRotation(view.pitch, view.yaw, view.perspective == 2);
+    auto basis = view.renderBasis;
+    if (!view.matrices && !basis)
+        basis = basisFromRotation(view.pitch, view.yaw, view.perspective == 2);
     if (!view.matrices && !basis) return;
 
     float const width = clip.right, height = clip.bottom;

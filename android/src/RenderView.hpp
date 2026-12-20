@@ -5,6 +5,19 @@
 namespace neat::android {
 using Matrix = std::array<float, 16>;
 
+// Columns of the inverse view are the camera's right, up and backward axes.
+// Translation is already accounted for by the renderer's world camera position.
+inline std::optional<CameraBasis> inverseBasis(Matrix const& v) {
+    for (float x : v) if (!std::isfinite(x)) return {};
+    Vec3 r{v[0], v[1], v[2]}, u{v[4], v[5], v[6]}, b{v[8], v[9], v[10]};
+    if (std::abs(v[3])+std::abs(v[7])+std::abs(v[11])+std::abs(v[15]-1) > 0.001f ||
+        std::abs(dot(r,r)-1) > 0.03f || std::abs(dot(u,u)-1) > 0.03f ||
+        std::abs(dot(b,b)-1) > 0.03f || std::abs(dot(r,u)) > 0.02f ||
+        std::abs(dot(r,b)) > 0.02f || std::abs(dot(u,b)) > 0.02f ||
+        dot(cross(r,u),b) < 0.98f) return {};
+    return CameraBasis{b * -1.0f, r, u};
+}
+
 struct RenderView {
     Matrix view, projection; // GLM column-major, origin relative to the world camera
 
