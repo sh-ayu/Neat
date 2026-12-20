@@ -1,4 +1,4 @@
-// Neat health bars for Minecraft Bedrock 1.26.70 (arm64-v8a) on LeviLauncher Android.
+// Neat health bars for Minecraft Bedrock 1.26.71.1 (arm64-v8a) on LeviLauncher Android.
 // ABI, offsets and the entity-registry lookup are adapted from QYCottage/BedrockTools
 // (MIT, Copyright (c) 2026 RadiantByte, commit 4e44324d). See THIRD_PARTY_NOTICES.md.
 // The attribute layout follows the LeviLamina 26.60 headers and is checked at run time.
@@ -44,7 +44,7 @@ constexpr char const* kTag = "Neat";
 #define NEAT_LOG(level, ...) __android_log_print(level, kTag, __VA_ARGS__)
 
 // ---------------------------------------------------------------------------------------------
-// Layout of Minecraft 1.26.70 arm64 objects (BedrockTools 4e44324d unless noted).
+// Layout of Minecraft 1.26.71.1 arm64 objects (BedrockTools 4e44324d unless noted).
 namespace offsets {
 constexpr std::size_t ActorEntityContext   = 0x8;
 constexpr std::size_t ActorDimension       = 0x1E0;
@@ -109,6 +109,8 @@ using FlushFn        = void (*)(void*, float, std::optional<float>);
 using ClipFn         = Area (*)(void*);
 using DrawTextFn     = void (*)(void*, void*, Area const&, std::string&&, Color const&, float, std::int32_t,
                                 Measure const&, Caret const&);
+using DrawTextViewFn = void (*)(void*, void*, Area const&, std::string_view, Color const&, float, std::int32_t,
+                                Measure const&, Caret const&);
 using TickFn         = void (*)(void*);
 using RenderLevelFn  = void (*)(void*, void*, void*);
 using FovFn          = float (*)(void*, float, bool); // LevelRendererPlayer::getFov(float, bool enableVariableFOV)
@@ -120,6 +122,7 @@ RenderLevelFn renderOriginal{};
 FovFn         fovOriginal{};
 PerspectiveFn perspectiveOriginal{};
 DrawTextFn    drawOriginal{};
+DrawTextViewFn drawViewOriginal{};
 FinishFn      finishOriginal{};
 // libminecraftpe.so's own operator delete, for memory the game allocated (as BedrockTools does).
 void (*gameDelete)(void*){};
@@ -283,6 +286,7 @@ void collect(void* player) {
             yaw   = field<float>(rotation, 4);
             haveRotation = std::isfinite(pitch) && std::isfinite(yaw);
         }
+
     }
     Camera   view;
     Settings config;
@@ -335,7 +339,8 @@ void collect(void* player) {
         if (isInvisible && isInvisible(actor)) continue;
         auto const* state = field<std::byte const*>(actor, ActorStateVector);
         auto const* shape = field<std::byte const*>(actor, ActorAABBShape);
-        if (!plausible(state) || !plausible(shape)) continue;
+        // Both components hold only floats, so pool entries are 4-byte aligned (seen on 1.26.71.1).
+        if (!plausible(state, alignof(float)) || !plausible(shape, alignof(float))) continue;
         Vec3 const min = field<Vec3>(shape, 0), max = field<Vec3>(shape, 12);
         if (!finite(min) || !finite(max) || !(max.x - min.x > 0.01f && max.y - min.y > 0.01f && max.z - min.z > 0.01f))
             continue;
@@ -397,6 +402,7 @@ void renderLevel(void* renderer, void* context, void* view) {
     if (!plausible(levelRendererPlayer)) return;
     Vec3 const position = field<Vec3>(levelRendererPlayer, offsets::CameraPosition);
     if (!finite(position)) return;
+
     auto const      now = Clock::now();
     std::lock_guard lock(stateLock);
     // No recent tick (the world was left, or a new one has not ticked yet): the copied rotation
@@ -442,6 +448,16 @@ void drawText(void* ctx, void* font, Area const& area, std::string&& text, Color
     drawOriginal(ctx, font, area, std::move(text), color, alpha, alignment, measure, caret);
 }
 
+void drawTextView(void* ctx, void* font, Area const& area, std::string_view text, Color const& color, float alpha,
+                  std::int32_t alignment, Measure const& measure, Caret const& caret) {
+    Guard guard;
+    if (active && !drawing) {
+        fontContext = ctx;
+        currentFont = font;
+    }
+    drawViewOriginal(ctx, font, area, text, color, alpha, alignment, measure, caret);
+}
+
 void render(void* ctx, void* font) {
     static auto const clipping   = function<ClipFn>(Id::MinecraftUIRenderContextGetFullClippingRectangle);
     static auto const lineLength = function<LineLengthFn>(Id::MinecraftUIRenderContextGetLineLength);
@@ -469,7 +485,7 @@ void render(void* ctx, void* font) {
         std::lock_guard lock(stateLock);
         drawnFrame = view.frame;
     }
-    // Perspective 2 is the front-facing third-person view (unverified on 1.26.70).
+    // Perspective 2 is the front-facing third-person view (unverified on 1.26.71.1).
     auto const basis = basisFromRotation(view.pitch, view.yaw, view.perspective == 2);
     if (!basis) return;
 
@@ -510,8 +526,12 @@ void render(void* ctx, void* font) {
             fill(ctx, {split, trackRight, trackTop, trackBottom}, {59 / 255.f, 62 / 255.f, 66 / 255.f, 1}, 1);
         // label->text is capped to kMaxInlineLabelBytes, so this temporary stays in libc++'s SSO
         // buffer: the game never has to free a heap buffer owned by this library's allocator.
-        drawOriginal(ctx, font, {x0, x1, y0 + scale, trackTop}, std::string(label->text), {1, 1, 1, 1}, 1, 2,
-                     Measure{scale, 0, true, false, false, 2}, Caret{0, false});
+        if (drawViewOriginal)
+            drawViewOriginal(ctx, font, {x0, x1, y0 + scale, trackTop}, label->text, {1, 1, 1, 1}, 1, 2,
+                             Measure{scale, 0, true, false, false, 2}, Caret{0, false});
+        else
+            drawOriginal(ctx, font, {x0, x1, y0 + scale, trackTop}, std::string(label->text), {1, 1, 1, 1}, 1, 2,
+                         Measure{scale, 0, true, false, false, 2}, Caret{0, false});
         // Flush per label so a nearer label's background covers farther text.
         flush(ctx, 0.016f, std::nullopt);
     }
@@ -544,6 +564,7 @@ Hook hooks[]{
     binding(Id::GetFov, fov, fovOriginal),
     binding(Id::GetPerspective, perspective, perspectiveOriginal),
     binding(Id::MinecraftUIRenderContextDrawText, drawText, drawOriginal),
+    binding(Id::MinecraftUIRenderContextDrawTextView, drawTextView, drawViewOriginal),
     binding(Id::MinecraftUIRenderContextFinish, finish, finishOriginal),
 };
 
@@ -629,7 +650,7 @@ public:
         std::error_code error;
         std::filesystem::create_directories(directory, error);
         // The switch is tied to the game version: a new version starts disabled.
-        auto const flag = directory / "enable-1.26.70.txt";
+        auto const flag = directory / "enable-1.26.71.1.txt";
         if (!std::filesystem::exists(flag, error)) std::ofstream(flag) << "off\n";
         std::string value;
         std::ifstream(flag) >> value;

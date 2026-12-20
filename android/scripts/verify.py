@@ -11,7 +11,7 @@ with ZipFile(path) as archive:
     names = set(archive.namelist())
     manifest = json.loads(archive.read("manifest.json"))
     assert manifest["type"] == "preload-native", manifest
-    assert manifest["minecraft_versions"] == ["1.26.70.x"], manifest
+    assert manifest["minecraft_versions"] == ["1.26.71.1"], manifest
     assert {"manifest.json", manifest["entry"], manifest["icon"], "LICENSE", "THIRD_PARTY_NOTICES.md"} <= names, names
     elf = archive.read(manifest["entry"])
 

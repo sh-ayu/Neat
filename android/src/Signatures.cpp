@@ -6,7 +6,9 @@
 #include <array>
 #include <charconv>
 #include <cstring>
+#include <fstream>
 #include <link.h>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -35,6 +37,9 @@ constexpr std::array<SignatureDefinition, SignatureCount> definitions{{
     {SignatureId::MinecraftUIRenderContextFillRectangle, "MinecraftUIRenderContextFillRectangle", "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 56 D0 3B D5 08 40 20 1E F3 03 02 AA ? ? ? F9 F4 03 01 AA F5 03 00 AA"},
     {SignatureId::MinecraftUIRenderContextGetFullClippingRectangle, "MinecraftUIRenderContextGetFullClippingRectangle", "? ? ? D1 ? ? ? A9 ? ? ? F9 ? ? ? 91 53 D0 3B D5 ? ? ? F9 ? ? ? F8 ? ? ? F9 ? ? ? F9 ? ? ? B4 ? ? ? 39 ? ? ? 36"},
     {SignatureId::MinecraftUIRenderContextFinish, "MinecraftUIRenderContextFinish", "? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 FD 03 00 91 ? ? ? F9 ? ? ? 1E"},
+    // drawText(Font&, RectangleArea const&, std::string_view, ...): the overload the UI actually calls
+    // on 1.26.71.1 (vtable slot after the std::string&& overload).
+    {SignatureId::MinecraftUIRenderContextDrawTextView, "MinecraftUIRenderContextDrawTextView", "? ? ? D1 ? ? ? 6D ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? A9 ? ? ? 91 55 D0 3B D5 E9 03 00 AA F3 03 00 AA ? ? ? F9 ? ? ? F8 ? ? ? F9 2B 0D 49 F8"},
 }};
 
 constexpr std::size_t instructionSize = sizeof(std::uint32_t);
@@ -93,6 +98,12 @@ Pattern compile(SignatureDefinition const& definition) {
 }
 
 struct Scan {
+    struct Segment {
+        std::uintptr_t start;
+        std::uint64_t  fileOffset;
+        std::size_t    size;
+    };
+
     explicit Scan(std::string_view name) : library(name), buckets(bucketCount) {
         for (auto const& definition : definitions) {
             auto pattern = compile(definition);
@@ -130,18 +141,89 @@ struct Scan {
         std::string_view const path     = info->dlpi_name ? info->dlpi_name : "";
         auto const             filename = path.substr(path.find_last_of('/') + 1);
         if (path != scan.library && filename != scan.library) return 0;
+        if (scan.filePath.empty() && !path.empty()) scan.filePath.assign(path);
         for (ElfW(Half) index = 0; index < info->dlpi_phnum; ++index) {
             auto const& header = info->dlpi_phdr[index];
             if (header.p_type != PT_LOAD || (header.p_flags & (PF_X | PF_R)) != (PF_X | PF_R)) continue;
             scan.segment(info->dlpi_addr + header.p_vaddr, header.p_filesz);
+            scan.segments.push_back({info->dlpi_addr + header.p_vaddr, header.p_offset, header.p_filesz});
         }
         return 1;
     }
 
+    // Another mod may have hooked a function before this mod enables (for example JavaChat hooks
+    // NormalTick and the UI Finish callback), overwriting the prologue in memory. Rescan the
+    // unmodified executable segments from the library file for anything the memory scan missed.
+    void scanMissingFromFile() {
+        bool anyMissing = false;
+        for (std::size_t i = 0; i < SignatureCount; ++i) {
+            if (!found[i]) {
+                missing[i]    = true;
+                duplicates[i] = false;
+                anyMissing    = true;
+            }
+        }
+        if (!anyMissing || filePath.empty() || segments.empty()) return;
+
+        std::size_t maxPattern = 0;
+        for (auto const& list : buckets)
+            for (auto const& pattern : list) maxPattern = std::max(maxPattern, pattern.size);
+        if (!maxPattern) return;
+
+        constexpr std::size_t chunkSize = 4 * 1024 * 1024;
+        std::ifstream         file(filePath, std::ios::binary);
+        if (!file) return;
+        std::vector<std::uint8_t> buffer;
+
+        for (auto const& seg : segments) {
+            auto const alignment = (instructionSize - seg.start % instructionSize) % instructionSize;
+            for (std::size_t pos = alignment; pos < seg.size;) {
+                auto const want      = std::min(chunkSize, seg.size - pos);
+                auto const loadStart = pos > maxPattern ? pos - maxPattern : std::size_t{0};
+                auto const loadEnd   = std::min(seg.size, pos + want + maxPattern);
+                auto const loadSize  = loadEnd - loadStart;
+                buffer.resize(loadSize);
+                file.clear();
+                file.seekg(static_cast<std::streamoff>(seg.fileOffset + loadStart), std::ios::beg);
+                file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(loadSize));
+                auto const got = static_cast<std::size_t>(file.gcount());
+                if (got) {
+                    auto const end = std::min(seg.size, pos + want);
+                    for (std::size_t wordOffset = pos; wordOffset + instructionSize <= end; wordOffset += instructionSize) {
+                        if (wordOffset < loadStart || wordOffset - loadStart + instructionSize > got) continue;
+                        std::uint32_t word;
+                        std::memcpy(&word, buffer.data() + (wordOffset - loadStart), instructionSize);
+                        for (auto const& pattern : buckets[bucket(word)]) {
+                            auto const id = static_cast<std::size_t>(pattern.definition->id);
+                            if (!missing[id] || word != pattern.anchor || wordOffset < pattern.anchorOffset) continue;
+                            auto const first = wordOffset - pattern.anchorOffset;
+                            if (first < loadStart) continue;
+                            auto const rel = first - loadStart;
+                            if (pattern.size > got - rel) continue;
+                            bool const hits = std::all_of(pattern.fixedBytes.begin(), pattern.fixedBytes.end(),
+                                                          [&](FixedByte const& byte) { return buffer[rel + byte.offset] == byte.value; });
+                            if (!hits) continue;
+                            if (found[id]) {
+                                duplicates[id] = true;
+                                found[id]      = 0;
+                            } else {
+                                found[id] = seg.start + first;
+                            }
+                        }
+                    }
+                }
+                pos += want;
+            }
+        }
+    }
+
     std::string_view                           library;
+    std::string                                filePath;
+    std::vector<Segment>                       segments;
     std::vector<std::vector<Pattern>>          buckets;
     std::array<std::uintptr_t, SignatureCount> found{};
     std::array<bool, SignatureCount>           duplicates{};
+    std::array<bool, SignatureCount>           missing{};
 };
 
 } // namespace
@@ -149,6 +231,8 @@ struct Scan {
 bool resolveAll(std::string_view libraryName) {
     Scan scan(libraryName);
     dl_iterate_phdr(Scan::module, &scan);
+    if (!std::all_of(scan.found.begin(), scan.found.end(), [](std::uintptr_t address) { return address != 0; }))
+        scan.scanMissingFromFile();
     addresses = scan.found;
     return std::all_of(addresses.begin(), addresses.end(), [](std::uintptr_t address) { return address != 0; });
 }

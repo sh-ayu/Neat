@@ -9,8 +9,8 @@ lib = Path(sys.argv[1]).resolve()
 # The icon is read from the Windows repository and never written there.
 icon = root.parent / "assets/icon.png"
 manifest = dict(type="preload-native", name="Neat", author="sh-ayu",
-                description="Experimental mob health bars. Enable via config/enable-1.26.70.txt",
-                version="0.1.4-android.1", minecraft_versions=["1.26.70.x"], entry=lib.name,
+                description="Experimental mob health bars. Enable via config/enable-1.26.71.1.txt",
+                version="0.1.4-android.1", minecraft_versions=["1.26.71.1"], entry=lib.name,
                 icon="icon.png", overwrite_files=["icon.png"], overwrite_folders=[])
 
 elf = lib.read_bytes()

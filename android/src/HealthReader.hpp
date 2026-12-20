@@ -1,4 +1,4 @@
-// Reads a mob's health from the entity registry of Minecraft Bedrock 1.26.70 (arm64).
+// Reads a mob's health from the entity registry of Minecraft Bedrock 1.26.71.1 (arm64).
 // Pure memory parsing with no game calls, so tests/HealthReaderTest.cpp can feed it fake layouts.
 // Registry layout adapted from QYCottage/BedrockTools (MIT, commit 4e44324d); the attribute
 // layout follows the LeviLamina 26.60 headers. See THIRD_PARTY_NOTICES.md.
@@ -24,9 +24,9 @@ T field(void const* base, std::size_t offset) {
 }
 
 // No upper bound: Android heap pointers carry a tag in the top byte.
-inline bool plausible(void const* pointer) {
+inline bool plausible(void const* pointer, std::size_t alignment = alignof(void*)) {
     auto const address = reinterpret_cast<std::uintptr_t>(pointer);
-    return address >= 0x10000 && address % alignof(void*) == 0;
+    return address >= 0x10000 && address % alignment == 0;
 }
 
 namespace layout {
